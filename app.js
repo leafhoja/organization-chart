@@ -12,7 +12,7 @@ const segments = {stem:"親側の線", bar:"中央の線", tail:"子側の線"};
 const defaultConnection = {childPort:"top", parentPort:"bottom"};
 const hints = {
   select:"箱をドラッグして移動。辺の丸から線をつなげます。",
-  connect:"下位の箱から上位の箱へ。辺の丸で接続位置を選べます。",
+  connect:"辺の丸で接続位置を選べます。上下に向かい合う丸はどちらからでもつなげます。",
   branch:"線をクリックして、分岐ブロックを追加できます。"
 };
 
@@ -849,7 +849,7 @@ function setHint() {
   const wire = nodes.get(chosenWire?.id);
   ui.hint.textContent = wireEdit ? wireEditHint(wireEdit.wireEnd) :
     wire ? wire.label + "の線を選択中。黒い端点をクリックまたはドラッグ。" :
-    pending ? "上位ブロックの丸や、分岐元の線を選んでください。" : hints[mode];
+    pending ? "つなぎ先の丸や、分岐元の線を選んでください。" : hints[mode];
 }
 
 function render({keepFields = false} = {}) {
@@ -940,7 +940,7 @@ function pickBox(id, port = null) {
         selectBlock(id);
       } else setMode("select");
     } else {
-      connectBlock(pending, id, null, {childPort:pendingPort || "top", parentPort:port || "bottom"});
+      applyWirePlan(planBlockConnection(pending, pendingPort, id, port));
     }
   } else {
     selectBlock(id);
@@ -1065,6 +1065,17 @@ function editWireEnd(kind) {
   if (wireEdit) ui["wire-grips"].querySelector('[data-wire-end="' + kind + '"]')?.focus({preventScroll:true});
 }
 
+function planBlockConnection(source, sourcePort, target, targetPort) {
+  if (sourcePort === "bottom" && (!targetPort || targetPort === "top")) {
+    const from = drawing.boxes.get(source);
+    const to = drawing.boxes.get(target);
+    if (to.y >= from.y + from.height) {
+      return {source:target, parent:source, connection:defaultConnection};
+    }
+  }
+  return {source, parent:target, connection:{childPort:sourcePort || "top", parentPort:targetPort || "bottom"}};
+}
+
 function plannedWire(gesture, target, cursor) {
   const {source, port, wireEnd} = gesture;
   const targetId = target.node?.dataset.node;
@@ -1073,7 +1084,7 @@ function plannedWire(gesture, target, cursor) {
   const previous = existing.connection || defaultConnection;
   const plan = {source, replace:!!wireEnd, parent:null, branch:null, connection:null};
   if (!wireEnd) {
-    if (targetId) return {...plan, parent:targetId, connection:{childPort:port, parentPort:target.port || "bottom"}};
+    if (targetId) return planBlockConnection(source, port, targetId, target.port);
     if (edge) return {...plan, branch:branchConfig(edge.id, cursor, source, port)};
   } else if (wireEnd === "junction" && edge) {
     return {...plan, branch:{...existing.branch, ...locateSegment(edge, cursor)}};
@@ -1148,7 +1159,7 @@ function previewWire(gesture, event) {
   byId("preview-wire").setAttribute("d", pathD(path));
   for (const element of ui.boxes.querySelectorAll(".snap-target")) element.classList.remove("snap-target");
   if (plan && !problem && target.node) {
-    const side = target.port || "bottom";
+    const side = plan.branch?.port || (target.node.dataset.node === plan.parent ? plan.connection.parentPort : plan.connection.childPort);
     target.node.querySelector?.('[data-handle="' + side + '"]')?.classList.add("snap-target");
   }
   if (gesture.wireEnd) {
@@ -1156,8 +1167,8 @@ function previewWire(gesture, event) {
   }
   const horizontalBranch = plan?.branch && path.length === 2 && path[0].y === path[1].y;
   ui.hint.textContent = problem || (horizontalBranch ? "水平にそろいました。" : plan ? (gesture.wireEnd ? "ここで接続位置を変更できます。" :
-    plan.branch ? "ここで離すと、線から分岐します。" : "ここで離すと、上位ブロックにつながります。") :
-    gesture.wireEnd ? wireEditHint(gesture.wireEnd) : "上位ブロックか分岐元の線までドラッグ。");
+    plan.branch ? "ここで離すと、線から分岐します。" : "ここで離すと、ブロックがつながります。") :
+    gesture.wireEnd ? wireEditHint(gesture.wireEnd) : "つなぎ先のブロックか分岐元の線までドラッグ。");
 }
 
 function moveDrag(event) {

@@ -1,0 +1,141 @@
+<!doctype html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>組織図エディター</title>
+<meta name="description" content="ブロックをつないで組織図を作るエディター">
+<link rel="stylesheet" href="./styles.css">
+</head>
+<body>
+<svg xmlns="http://www.w3.org/2000/svg" width="0" height="0" style="position:absolute" aria-hidden="true">
+  <symbol id="i-org" viewBox="0 0 24 24"><rect x="9" y="3" width="6" height="5" rx="1"/><rect x="3" y="16" width="6" height="5" rx="1"/><rect x="15" y="16" width="6" height="5" rx="1"/><path d="M12 8v5M6 16v-3h12v3"/></symbol>
+  <symbol id="i-box" viewBox="0 0 24 24"><rect x="4" y="5" width="16" height="14" rx="3"/></symbol>
+  <symbol id="i-plus" viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></symbol>
+  <symbol id="i-minus" viewBox="0 0 24 24"><path d="M5 12h14"/></symbol>
+  <symbol id="i-cursor" viewBox="0 0 24 24"><path d="m4 3 15 8-7 2-3 7L4 3Z"/></symbol>
+  <symbol id="i-connect" viewBox="0 0 24 24"><circle cx="6" cy="5" r="2.5"/><circle cx="18" cy="19" r="2.5"/><path d="M6 7.5V12h12v4.5"/></symbol>
+  <symbol id="i-branch" viewBox="0 0 24 24"><path d="M6 3v18m0-9h7l3-5h3m-6 5 3 5h3"/></symbol>
+  <symbol id="i-eye" viewBox="0 0 24 24"><path d="M2.5 12s3.7-6 9.5-6 9.5 6 9.5 6-3.7 6-9.5 6-9.5-6-9.5-6Z"/><circle cx="12" cy="12" r="2.5"/></symbol>
+  <symbol id="i-undo" viewBox="0 0 24 24"><path d="m9 5-5 5 5 5m-5-5h10a5 5 0 0 1 0 10"/></symbol>
+  <symbol id="i-redo" viewBox="0 0 24 24"><path d="m15 5 5 5-5 5m5-5H10a5 5 0 0 0 0 10"/></symbol>
+  <symbol id="i-fit" viewBox="0 0 24 24"><path d="M8 4H4v4m12-4h4v4m0 8v4h-4M4 16v4h4"/><rect x="8" y="8" width="8" height="8" rx="1"/></symbol>
+  <symbol id="i-check" viewBox="0 0 24 24"><path d="m5 12 4 4L19 6"/></symbol>
+  <symbol id="i-more" viewBox="0 0 24 24"><circle cx="5" cy="12" r="1"/><circle cx="12" cy="12" r="1"/><circle cx="19" cy="12" r="1"/></symbol>
+  <symbol id="i-info" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 11v5m0-8h.01"/></symbol>
+  <symbol id="i-trash" viewBox="0 0 24 24"><path d="M4 7h16M9 7V4h6v3m3 0-1 13H7L6 7m4 4v5m4-5v5"/></symbol>
+  <symbol id="i-download" viewBox="0 0 24 24"><path d="M12 4v11m-4-4 4 4 4-4m-11 6v3h14v-3"/></symbol>
+  <symbol id="i-print" viewBox="0 0 24 24"><path d="M7 7V3h10v4M7 17H4V8h16v9h-3"/><path d="M7 13h10v8H7zm9-2h.01"/></symbol>
+</svg>
+<header class="header" id="header">
+  <div class="brand"><span class="brand-icon"><svg class="ico" aria-hidden="true"><use href="#i-org"/></svg></span>組織図エディター</div>
+  <span class="header-divider"></span>
+  <input id="project-title" class="project-title" aria-label="組織図のタイトル" maxlength="100" value="組織図">
+  <div class="header-actions">
+    <div class="save-status" id="save-status" role="status"><svg class="ico" aria-hidden="true"><use href="#i-check"/></svg><span>自動保存済み</span></div>
+    <details class="menu" id="file-menu">
+      <summary class="icon-button" aria-label="ファイルメニュー" title="ファイルメニュー"><svg class="ico" aria-hidden="true"><use href="#i-more"/></svg></summary>
+      <div class="menu-popover">
+        <button type="button" data-action="new">新しい組織図</button>
+        <button type="button" data-action="sample">サンプルを開く</button>
+        <button type="button" data-action="save-json">編集用データを保存</button>
+        <button type="button" data-action="open-json">編集用データを開く</button>
+      </div>
+    </details>
+    <button class="button primary" id="publish" type="button"><svg class="ico" aria-hidden="true"><use href="#i-eye"/></svg>公開ビュー</button>
+  </div>
+</header>
+<main class="editor" id="editor">
+  <aside class="sidebar" aria-label="構成">
+    <div class="panel-head"><h2>構成</h2><span class="panel-count" id="count"></span></div>
+    <div class="tree" id="tree"></div>
+    <div class="sidebar-foot"><button type="button" class="button" data-action="add"><svg class="ico" aria-hidden="true"><use href="#i-plus"/></svg>ブロックを追加</button></div>
+  </aside>
+  <section class="main" aria-label="編集キャンバス">
+    <div class="toolbar" role="toolbar" aria-label="編集ツール">
+      <div class="tool-group">
+        <button class="tool" type="button" data-mode="select" title="選択（V）"><svg class="ico" aria-hidden="true"><use href="#i-cursor"/></svg>選択</button>
+        <button class="tool" type="button" data-mode="connect" title="接続（C）"><svg class="ico" aria-hidden="true"><use href="#i-connect"/></svg>接続</button>
+        <button class="tool" type="button" data-mode="branch" title="分岐（B）"><svg class="ico" aria-hidden="true"><use href="#i-branch"/></svg>分岐</button>
+      </div>
+      <div class="tool-group">
+        <button class="button history-button" type="button" data-action="undo" title="元に戻す（⌘ / Ctrl + Z）"><svg class="ico" aria-hidden="true"><use href="#i-undo"/></svg>元に戻す</button>
+        <button class="button history-button" type="button" data-action="redo" aria-label="やり直す" title="やり直す（⌘ / Ctrl + Shift + Z）"><svg class="ico" aria-hidden="true"><use href="#i-redo"/></svg><span>やり直す</span></button>
+        <span class="toolbar-divider"></span>
+        <button class="icon-button" type="button" data-action="help" aria-label="使い方" title="使い方"><svg class="ico" aria-hidden="true"><use href="#i-info"/></svg></button>
+      </div>
+    </div>
+    <div class="viewport" id="viewport" data-mode="select">
+      <div class="world" id="world">
+        <div class="diagram" id="diagram">
+          <svg class="wire-layer" id="wires" xmlns="http://www.w3.org/2000/svg" aria-hidden="true"></svg>
+          <div class="boxes" id="boxes"></div>
+          <div class="wire-grips" id="wire-grips"></div>
+          <button type="button" class="button cut-wire" id="cut-wire" data-action="cut-wire" hidden>線を切断</button>
+        </div>
+      </div>
+      <div class="empty" id="empty" hidden><h2>ブロックを追加しましょう</h2><p>役職や部署を追加し、つないで組織図を作れます。</p><button type="button" class="button primary" data-action="add"><svg class="ico" aria-hidden="true"><use href="#i-plus"/></svg>ブロックを追加</button></div>
+    </div>
+    <div class="canvas-footer">
+      <div class="hint" id="hint"></div>
+      <div class="zoom">
+        <button class="icon-button" type="button" data-action="zoom-out" aria-label="縮小" title="縮小"><svg class="ico" aria-hidden="true"><use href="#i-minus"/></svg></button><span class="zoom-value" id="zoom-value"></span>
+        <button class="icon-button" type="button" data-action="zoom-in" aria-label="拡大" title="拡大"><svg class="ico" aria-hidden="true"><use href="#i-plus"/></svg></button>
+        <button class="icon-button" type="button" data-action="fit" aria-label="全体を表示" title="全体を表示"><svg class="ico" aria-hidden="true"><use href="#i-fit"/></svg></button>
+      </div>
+    </div>
+  </section>
+  <aside class="inspector" aria-label="設定">
+    <div class="panel-head"><h2 id="inspector-title">ブロック設定</h2><span class="panel-type" id="inspector-type"></span></div>
+    <div class="properties" id="properties"></div>
+  </aside>
+</main>
+<main class="viewer" id="viewer" hidden>
+  <header class="viewbar">
+    <div class="brand"><span class="brand-icon"><svg class="ico" aria-hidden="true"><use href="#i-org"/></svg></span>公開ビュー</div>
+    <div class="tool-group">
+      <button class="button" type="button" data-action="close-preview">編集に戻る</button>
+      <button class="button" type="button" data-action="print"><svg class="ico" aria-hidden="true"><use href="#i-print"/></svg>印刷</button>
+      <button class="button primary" type="button" data-action="download"><svg class="ico" aria-hidden="true"><use href="#i-download"/></svg>HTMLを保存</button>
+    </div>
+  </header>
+  <article class="view-sheet">
+    <h1 id="view-title"></h1>
+    <p class="view-help" id="view-help">ブロックをクリックすると詳細が開きます。</p>
+    <div class="view-chart" id="view-chart"></div>
+  </article>
+</main>
+<dialog class="detail-dialog" id="role-detail" aria-labelledby="role-detail-title">
+  <h2 id="role-detail-title"></h2>
+  <p class="role-detail-text" id="role-detail-body"></p>
+  <form method="dialog" class="dialog-actions"><button class="button primary">閉じる</button></form>
+</dialog>
+<dialog id="help">
+  <h2>使い方</h2>
+  <ul>
+    <li>「選択」で箱をドラッグすると、マス目に沿って移動します。箱にフォーカスして矢印キーを押すと、１マスずつ移動できます。</li>
+    <li>下位ブロックの辺の中央にある丸から、上位ブロックの丸までドラッグすると、その２辺がつながります。丸を１つずつクリックしてもつなげられます。</li>
+    <li>「選択」で線をクリックすると、その場で「線を切断」を選べます。並列の線は、切りたい箱に近いところをクリックすると選び分けられます。</li>
+    <li>線を選び、黒い端点を別の辺の丸へドラッグするか、黒い端点と移動先の丸を順にクリックします。分岐点の黒い丸は幹線上の別の位置に移せます。</li>
+    <li>上位ブロックを付け替えるときは、既存の線の上位側の端点を使います。別の上位ブロックへ新しく線を引こうとすると警告が出ます。</li>
+    <li>「分岐」を選んで線をクリックすると、そこから横に伸びるブロックを追加できます。既存の箱は、その丸を線までドラッグします。</li>
+    <li>分岐ブロックを選ぶと、左右の配置や、線が箱のどの辺につながるかを変更できます。</li>
+    <li>ブロック設定の「役職・部署の詳細」に説明を書くと、公開ビューで箱をクリックして読めます。</li>
+  </ul>
+  <form method="dialog" class="dialog-actions"><button class="button primary">閉じる</button></form>
+</dialog>
+<dialog id="confirm">
+  <h2 id="confirm-title"></h2>
+  <p id="confirm-body"></p>
+  <form method="dialog" class="dialog-actions"><button class="button" value="cancel">キャンセル</button><button class="button primary" value="ok">続ける</button></form>
+</dialog>
+<input type="file" id="import" accept=".json,application/json" hidden>
+<div class="context-menu" id="node-menu" role="menu" aria-label="ブロックの操作" hidden>
+  <button type="button" role="menuitem" data-node-action="rename">名前を変更</button>
+  <button type="button" role="menuitem" data-node-action="detail"><svg class="ico" aria-hidden="true"><use href="#i-info"/></svg>役職・部署の詳細を編集</button>
+  <button type="button" role="menuitem" data-node-action="delete"><svg class="ico" aria-hidden="true"><use href="#i-trash"/></svg>ブロックを削除</button>
+</div>
+<div class="toast" id="toast" role="status" hidden></div>
+<script src="./app.js" defer></script>
+</body>
+</html>

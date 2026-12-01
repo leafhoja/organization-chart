@@ -16,6 +16,7 @@
   <symbol id="i-cursor" viewBox="0 0 24 24"><path d="m4 3 15 8-7 2-3 7L4 3Z"/></symbol>
   <symbol id="i-connect" viewBox="0 0 24 24"><circle cx="6" cy="5" r="2.5"/><circle cx="18" cy="19" r="2.5"/><path d="M6 7.5V12h12v4.5"/></symbol>
   <symbol id="i-branch" viewBox="0 0 24 24"><path d="M6 3v18m0-9h7l3-5h3m-6 5 3 5h3"/></symbol>
+  <symbol id="i-frame" viewBox="0 0 24 24"><rect x="4" y="5" width="16" height="14" stroke-dasharray=".5 3.25"/></symbol>
   <symbol id="i-eye" viewBox="0 0 24 24"><path d="M2.5 12s3.7-6 9.5-6 9.5 6 9.5 6-3.7 6-9.5 6-9.5-6-9.5-6Z"/><circle cx="12" cy="12" r="2.5"/></symbol>
   <symbol id="i-undo" viewBox="0 0 24 24"><path d="m9 5-5 5 5 5m-5-5h10a5 5 0 0 1 0 10"/></symbol>
   <symbol id="i-redo" viewBox="0 0 24 24"><path d="m15 5 5 5-5 5m5-5H10a5 5 0 0 0 0 10"/></symbol>
@@ -55,8 +56,9 @@
     <div class="toolbar" role="toolbar" aria-label="編集ツール">
       <div class="tool-group">
         <button class="tool" type="button" data-mode="select" title="選択（V）"><svg class="ico" aria-hidden="true"><use href="#i-cursor"/></svg>選択</button>
-        <button class="tool" type="button" data-mode="connect" title="接続（C）"><svg class="ico" aria-hidden="true"><use href="#i-connect"/></svg>接続</button>
+        <button class="tool" type="button" data-mode="connect" title="新しい線をつなぐ（C）"><svg class="ico" aria-hidden="true"><use href="#i-connect"/></svg>接続</button>
         <button class="tool" type="button" data-mode="branch" title="分岐（B）"><svg class="ico" aria-hidden="true"><use href="#i-branch"/></svg>分岐</button>
+        <button class="tool" type="button" data-mode="frame" title="点線枠（F）"><svg class="ico" aria-hidden="true"><use href="#i-frame"/></svg>点線枠</button>
       </div>
       <div class="tool-group">
         <button class="button history-button" type="button" data-action="undo" title="元に戻す（⌘ / Ctrl + Z）"><svg class="ico" aria-hidden="true"><use href="#i-undo"/></svg>元に戻す</button>
@@ -68,8 +70,10 @@
     <div class="viewport" id="viewport" data-mode="select">
       <div class="world" id="world">
         <div class="diagram" id="diagram">
+          <svg class="frame-layer" id="frames" xmlns="http://www.w3.org/2000/svg"></svg>
           <svg class="wire-layer" id="wires" xmlns="http://www.w3.org/2000/svg" aria-hidden="true"></svg>
           <div class="boxes" id="boxes"></div>
+          <svg class="frame-layer" id="frame-grips" xmlns="http://www.w3.org/2000/svg"></svg>
           <div class="wire-grips" id="wire-grips"></div>
           <button type="button" class="button cut-wire" id="cut-wire" data-action="cut-wire" hidden>線を切断</button>
         </div>
@@ -113,13 +117,19 @@
 <dialog id="help">
   <h2>使い方</h2>
   <ul>
-    <li>「選択」で箱をドラッグすると、マス目に沿って移動します。箱にフォーカスして矢印キーを押すと、１マスずつ移動できます。</li>
-    <li>上下に並んだ箱は、上の箱の下辺と下の箱の上辺の丸を、どちらからでもつなげます。ほかの辺を使う場合は下位から上位へドラッグします。丸を順にクリックしても接続できます。</li>
+    <li>「選択」で箱をドラッグすると、近くにあるほかの箱の辺や中心、マス目に揃います。箱にフォーカスして矢印キーを押すと、1マスずつ移動できます。</li>
+    <li>箱を選ぶと四角いハンドルが表示されます。左右で幅、上下で高さ、四隅で両方を変えられます。変更量が半マス刻みに近いと吸着します。Shiftキーを押しながら角をドラッグすると縦横比を保てます。ブロック設定では幅と高さを数値で入力できます。</li>
+    <li>「点線枠」で、囲みたい範囲の一隅から反対側の隅までドラッグします。「選択」で枠線をドラッグすると移動し、選んだ枠の四隅をドラッグすると大きさを変更できます。枠線がブロックに近いと余白を揃えます。</li>
+    <li>箱や点線枠は、速くドラッグすると吸着しにくくなります。細かく位置や大きさを調整するには、Option（Alt）キーを押しながらドラッグします。</li>
+    <li>枠を選んで「名前（任意）」に入力すると、枠の左上に名前が付きます。「文字サイズ（px）」で名前の大きさを変更できます。境界線に収まらない場合や名前がブロックに重なる場合は、枠のすぐ上に表示します。</li>
+    <li>「接続」（C）を選ぶと、箱の各辺の中央に青い丸が出ます。下位にする箱の丸から上位にする箱の丸へドラッグするか、順にクリックします。上位がある箱から上位がない箱へ引いたときは、接続先を下位にするか確認できます。</li>
     <li>「選択」で線をクリックすると、その場で「線を切断」を選べます。並列の線は、切りたい箱に近いところをクリックすると選び分けられます。</li>
-    <li>線を選び、黒い端点を別の辺の丸へドラッグするか、黒い端点と移動先の丸を順にクリックします。分岐点の黒い丸は幹線上の別の位置に移せます。</li>
-    <li>上位ブロックを付け替えるときは、既存の線の上位側の端点を使います。別の上位ブロックへ新しく線を引こうとすると警告が出ます。</li>
-    <li>「分岐」を選んで線をクリックすると、そこから横に伸びるブロックを追加できます。既存の箱は、その丸を線までドラッグします。</li>
+    <li>「選択」で、箱に近いところで線をつかみ、同じ箱の別の辺へドラッグすると、線が出る位置を変えられます。線をクリックして黒い端点を出し、その端点を動かすこともできます。分岐点は幹線上の別の位置に移せます。</li>
+    <li>上位ブロックを付け替えるときは、既存の線の上位側の端点を使います。上位が二つになる接続や、上下関係が循環する接続はできません。</li>
+    <li>「分岐」を選んで線をクリックすると、そこから横に伸びるブロックを追加できます。既存の箱を分岐につなげるには、「接続」で青い丸から線までドラッグします。</li>
     <li>分岐ブロックを選ぶと、左右の配置や、線が箱のどの辺につながるかを変更できます。</li>
+    <li>「選択」で箱を左クリックすると、ブロック設定の名前欄で編集できます。名前の横にある「太字」と「縦書き」で、箱に表示する文字の太さと向きを切り替えられます。</li>
+    <li>ブロック設定の「背景色」で箱を色分けできます。「白に戻す」で初期の色に戻せます。</li>
     <li>ブロック設定の「役職・部署の詳細」に説明を書くと、公開ビューで箱をクリックして読めます。</li>
   </ul>
   <form method="dialog" class="dialog-actions"><button class="button primary">閉じる</button></form>

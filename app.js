@@ -1,24 +1,45 @@
 "use strict";
 const GRID_SIZE = 24;
 const BRANCH_SNAP = 10;
+const BRANCH_CLEARANCE = 8;
 const BOX_WIDTH = 144;
 const BOX_HEIGHT = 53;
+const LABEL_LINE_HEIGHT = 18;
+const MIN_BLOCK_WIDTH = 48;
+const MIN_BLOCK_HEIGHT = 34;
+const MAX_BLOCK_SIZE = 4096;
+const BLOCK_RESIZE_STEP = GRID_SIZE / 2;
+const BLOCK_RESIZE_SNAP_DISTANCE = 4;
+const blockResizeGrips = {nw:"左上", n:"上", ne:"右上", e:"右", se:"右下", s:"下", sw:"左下", w:"左"};
 const COLUMN_GAP = 48;
 const LEVEL_GAP = 63;
 const PADDING = GRID_SIZE;
+const PLACEMENT_SNAP_DISTANCE = 7;
+const FRAME_VERTICAL_SNAP_DISTANCE = 5;
+const SNAP_FULL_SPEED = 0.15;
+const SNAP_RELEASE_SPEED = 0.75;
+const MIN_FRAME_SIZE = 12;
+const FRAME_BLOCK_MARGIN = 16;
+const FRAME_LABEL_LIMIT = 60;
+const DEFAULT_FRAME_LABEL_SIZE = 13;
+const MIN_FRAME_LABEL_SIZE = 8;
+const MAX_FRAME_LABEL_SIZE = 72;
+const FRAME_LABEL_INSET = 14;
+const DEFAULT_BLOCK_COLOR = "#ffffff";
 const STORE_KEY = "soshikizu-editor.v1";
 const ports = {top:"上", right:"右", bottom:"下", left:"左"};
 const segments = {stem:"親側の線", bar:"中央の線", tail:"子側の線"};
 const defaultConnection = {childPort:"top", parentPort:"bottom"};
 const hints = {
-  select:"箱をドラッグして移動。辺の丸から線をつなげます。",
-  connect:"辺の丸で接続位置を選べます。上下に向かい合う丸はどちらからでもつなげます。",
-  branch:"線をクリックして、分岐ブロックを追加できます。"
+  select:"箱の中をドラッグで移動。箱を選ぶとサイズ変更の四角が出ます。新しい線は「接続」（C）。",
+  connect:"下位の箱の青い丸から上位の箱の青い丸へドラッグ。丸を順にクリックしてもつなげられます。",
+  branch:"線をクリックして、分岐ブロックを追加できます。",
+  frame:"囲みたい範囲の一隅から、反対側の隅までドラッグします。"
 };
 
 const byId = id => document.getElementById(id);
 const ui = Object.fromEntries([
-  "header", "editor", "viewport", "world", "diagram", "wires", "boxes", "empty", "cut-wire", "wire-grips",
+  "header", "editor", "viewport", "world", "diagram", "frames", "frame-grips", "wires", "boxes", "empty", "cut-wire", "wire-grips",
   "tree", "count", "properties", "inspector-title", "inspector-type", "hint",
   "project-title", "save-status", "file-menu", "publish", "viewer", "view-title", "view-help",
   "view-chart", "role-detail", "role-detail-title", "role-detail-body",
@@ -30,6 +51,18 @@ const escapeHTML = value => String(value).replace(/[&<>"']/g, c => ({
 const icon = name => '<svg class="ico" aria-hidden="true"><use href="#i-' + name + '"/></svg>';
 const clamp = (value, min, max) => Math.max(min, Math.min(max, value));
 const snap = value => Math.round(value / GRID_SIZE) * GRID_SIZE;
+
+function starterGraph() {
+  return {
+    title:"無題の組織図",
+    nodes:[
+      {id:"representative", label:"代表", detail:"", parent:null, branch:null},
+      {id:"department-a", label:"部門A", detail:"", parent:"representative", branch:null},
+      {id:"department-b", label:"部門B", detail:"", parent:"representative", branch:null}
+    ],
+    frames:[]
+  };
+}
 
 function sample() {
   return {
@@ -44,7 +77,8 @@ function sample() {
       {id:"overseas", label:"海外営業課", detail:"", parent:"sales", branch:null},
       {id:"products", label:"製品開発課", detail:"", parent:"development", branch:null},
       {id:"technology", label:"技術企画課", detail:"", parent:"development", branch:null}
-    ]
+    ],
+    frames:[]
   };
 }
 
@@ -61,22 +95,56 @@ function dependsOn(nodes, startingAt, sought) {
   return false;
 }
 
+function cleanFrameLabel(value) {
+  return typeof value === "string" ? value.replace(/[\r\n]+/g, " ").trim().slice(0, FRAME_LABEL_LIMIT) : "";
+}
+
+function cleanFrameLabelSize(value) {
+  return Number.isFinite(value) ? clamp(Math.round(value), MIN_FRAME_LABEL_SIZE, MAX_FRAME_LABEL_SIZE) : DEFAULT_FRAME_LABEL_SIZE;
+}
+
+function cleanBlockColor(value) {
+  if (typeof value !== "string" || !/^#[0-9a-f]{6}$/i.test(value)) return undefined;
+  const color = value.toLowerCase();
+  return color === DEFAULT_BLOCK_COLOR ? undefined : color;
+}
+
+function cleanBlockPosition(position, snapToGrid = false) {
+  return Number.isFinite(position?.x) && Number.isFinite(position?.y)
+    ? point(snapToGrid ? snap(position.x) : Math.round(position.x), snapToGrid ? snap(position.y) : Math.round(position.y)) : null;
+}
+
+function cleanBlockSize(size) {
+  if (!Number.isFinite(size?.width) || !Number.isFinite(size?.height)) return undefined;
+  return {
+    width:clamp(Math.round(size.width), MIN_BLOCK_WIDTH, MAX_BLOCK_SIZE),
+    height:clamp(Math.round(size.height), MIN_BLOCK_HEIGHT, MAX_BLOCK_SIZE)
+  };
+}
+
 function normalize(raw) {
   if (!raw || typeof raw.title !== "string" || !Array.isArray(raw.nodes)) throw new Error("Invalid chart");
   const nodes = raw.nodes.map(node => {
     if (!node || typeof node.id !== "string" || !/^[\w-]+$/.test(node.id) || typeof node.label !== "string") throw new Error("Invalid block");
+    const parent = typeof node.parent === "string" ? node.parent : null;
     const branch = node.branch;
-    const position = Number.isFinite(node.position?.x) && Number.isFinite(node.position?.y)
-      ? {x:snap(node.position.x), y:snap(node.position.y)} : null;
+    const rootPosition = !parent && !branch && cleanBlockPosition(node.rootPosition, true);
     const connection = node.connection ? {
       childPort:Object.hasOwn(ports, node.connection.childPort) ? node.connection.childPort : defaultConnection.childPort,
       parentPort:Object.hasOwn(ports, node.connection.parentPort) ? node.connection.parentPort : defaultConnection.parentPort
     } : null;
+    const backgroundColor = cleanBlockColor(node.backgroundColor);
+    const size = cleanBlockSize(node.size);
     return {
       id:node.id, label:node.label.trim().slice(0, 100) || "ブロック",
+      ...(typeof node.bold === "boolean" ? {bold:node.bold} : {}),
+      ...(node.verticalLabel === true ? {verticalLabel:true} : {}),
+      ...(backgroundColor ? {backgroundColor} : {}),
+      ...(size ? {size} : {}),
       detail:typeof node.detail === "string" ? node.detail : "",
-      parent:typeof node.parent === "string" ? node.parent : null,
-      position,
+      parent,
+      position:cleanBlockPosition(node.position),
+      ...(rootPosition ? {rootPosition} : {}),
       connection,
       branch:branch ? {
         edge:branch.edge,
@@ -100,7 +168,23 @@ function normalize(raw) {
       upstream = node?.parent || node?.branch?.edge;
     }
   }
-  return {title:raw.title.trim().slice(0, 100) || "組織図", nodes};
+  const frames = raw.frames === undefined ? [] : raw.frames;
+  if (!Array.isArray(frames)) throw new Error("Invalid frames");
+  const frameIds = new Set();
+  const normalizedFrames = frames.map(frame => {
+    if (!frame || typeof frame.id !== "string" || !/^[\w-]+$/.test(frame.id) || frameIds.has(frame.id)) {
+      throw new Error("Invalid frame ID");
+    }
+    const {id, x, y, width, height} = frame;
+    if (![x, y, width, height, x + width, y + height].every(Number.isFinite) ||
+        width < MIN_FRAME_SIZE || height < MIN_FRAME_SIZE) throw new Error("Invalid frame bounds");
+    frameIds.add(id);
+    const label = cleanFrameLabel(frame.label);
+    const labelSize = cleanFrameLabelSize(frame.labelSize);
+    return {id, x, y, width, height, ...(label ? {label} : {}),
+      ...(labelSize !== DEFAULT_FRAME_LABEL_SIZE ? {labelSize} : {})};
+  });
+  return {title:raw.title.trim().slice(0, 100) || "組織図", nodes, frames:normalizedFrames};
 }
 
 function loadGraph() {
@@ -110,28 +194,83 @@ function loadGraph() {
   } catch {
     // The editor remains usable if local storage is unavailable.
   }
-  return sample();
+  return starterGraph();
 }
 
 const measure = document.createElement("canvas").getContext("2d");
-measure.font = '650 14px -apple-system, BlinkMacSystemFont, "Hiragino Sans", "Noto Sans JP", Meiryo, sans-serif';
+const chartFontFamily = '-apple-system, BlinkMacSystemFont, "Hiragino Sans", "Noto Sans JP", Meiryo, sans-serif';
 const graphemes = typeof Intl.Segmenter === "function" ? new Intl.Segmenter("ja", {granularity:"grapheme"}) : null;
+const eastAsianLabelCharacter = /[\p{Script_Extensions=Han}\p{Script_Extensions=Hiragana}\p{Script_Extensions=Katakana}\p{Script_Extensions=Hangul}]/u;
 
-function wrap(label) {
+function labelWeight(node) {
+  return node.bold ? 700 : 400;
+}
+
+function blockTextColor(backgroundColor) {
+  const [red, green, blue] = [1, 3, 5].map(offset => {
+    const value = parseInt(backgroundColor.slice(offset, offset + 2), 16) / 255;
+    return value <= 0.04045 ? value / 12.92 : ((value + 0.055) / 1.055) ** 2.4;
+  });
+  const luminance = red * 0.2126 + green * 0.7152 + blue * 0.0722;
+  const contrastWithBlack = (luminance + 0.05) / 0.05;
+  const contrastWithWhite = 1.05 / (luminance + 0.05);
+  return contrastWithBlack >= contrastWithWhite ? "#000000" : "#ffffff";
+}
+
+function wrapLabel(node, inlineSize) {
+  measure.font = labelWeight(node) + " 14px " + chartFontFamily;
   const lines = [];
-  for (const paragraph of label.split(/\r?\n/)) {
+  for (const paragraph of node.label.split(/\r?\n/)) {
     let line = "";
+    let advance = 0;
     const characters = graphemes ? Array.from(graphemes.segment(paragraph), item => item.segment) : Array.from(paragraph);
     for (const character of characters) {
-      if (line && measure.measureText(line + character).width > BOX_WIDTH - 22) {
+      // Upright Latin glyphs use the font's vertical metrics, even when their horizontal widths are narrow.
+      const characterAdvance = node.verticalLabel
+        ? Math.max(eastAsianLabelCharacter.test(character) ? 14 : LABEL_LINE_HEIGHT, measure.measureText(character).width)
+        : 0;
+      const lineAdvance = node.verticalLabel ? advance + characterAdvance : measure.measureText(line + character).width;
+      if (line && lineAdvance > inlineSize - 22) {
         lines.push(line);
         line = "";
+        advance = 0;
       }
       line += character;
+      advance += characterAdvance;
     }
     lines.push(line);
   }
   return lines;
+}
+
+function labelCrossSize(lines) {
+  return lines.length * LABEL_LINE_HEIGHT + 16;
+}
+
+function blockLabelLayout(node, size) {
+  if (node.verticalLabel) {
+    const height = size?.height ?? BOX_WIDTH;
+    const lines = wrapLabel(node, height);
+    return {width:Math.max(size?.width ?? BOX_HEIGHT, labelCrossSize(lines)), height, lines};
+  }
+  const width = size?.width ?? BOX_WIDTH;
+  const lines = wrapLabel(node, width);
+  return {width, height:Math.max(size?.height ?? BOX_HEIGHT, labelCrossSize(lines)), lines};
+}
+
+function verticalLabelSVG(node, columns, centerX, centerY, fill) {
+  const text = columns.map((column, i) =>
+    '<tspan x="' + (centerX + ((columns.length - 1) / 2 - i) * LABEL_LINE_HEIGHT) + '" y="' + centerY + '">' +
+    escapeHTML(column) + '</tspan>'
+  ).join("");
+  return '<text fill="' + fill + '" text-anchor="middle" dominant-baseline="central" font-weight="' +
+    labelWeight(node) + '" style="writing-mode:vertical-rl;text-orientation:upright;white-space:pre">' + text + '</text>';
+}
+
+function editorBlockLabel(node, box, lines) {
+  if (!node.verticalLabel) return escapeHTML(lines.join("\n"));
+  return '<svg class="node-vertical-label" aria-hidden="true">' +
+    verticalLabelSVG(node, lines, box.width / 2, box.height / 2, "currentColor") + '</svg>';
 }
 
 function point(x, y) { return {x, y}; }
@@ -302,22 +441,125 @@ function routeBranch(start, box, config, obstacles) {
   return compactPath(routeBetween(start, lead, obstacles, {suffix:[end], horizontal:true}));
 }
 
-function branchGeometry(edge, box, config, obstacles) {
-  const start = branchPoint(edge, config.segment, config.at);
+function branchBarriers(siblings, clearance) {
+  const pad = clearance - 1;
+  return siblings.flatMap(({points}) => points.slice(1).map((end, i) => {
+    const start = points[i];
+    return {
+      x:Math.min(start.x, end.x) - pad, y:Math.min(start.y, end.y) - pad,
+      width:Math.abs(end.x - start.x) + 2 * pad, height:Math.abs(end.y - start.y) + 2 * pad
+    };
+  }));
+}
+
+function branchGeometry(edge, box, config, obstacles, siblings) {
+  const requested = branchPoint(edge, config.segment, config.at);
   const end = portAt(box, config.port);
-  const aligned = point(start.x, end.y);
-  const outwardX = outward[config.port].x;
-  if (outwardX * (start.x - end.x) > 0 && Math.abs(start.y - end.y) <= BRANCH_SNAP) {
-    const zone = branchZone(edge, config.segment);
-    const onStem = start.y === end.y || zone.slice(1).some((b, i) => {
-      const a = zone[i];
-      return a.x === aligned.x && b.x === aligned.x && aligned.y > Math.min(a.y, b.y) && aligned.y < Math.max(a.y, b.y);
-    });
-    if (onStem && segmentClear(aligned, end, obstacles.filter(other => other !== box))) {
-      return {start:aligned, points:[aligned, end]};
+  const direction = outward[config.port];
+  const otherBoxes = obstacles.filter(other => other !== box);
+  const visibleEdge = compactPath(edge.points);
+  const verticalRun = visibleEdge.slice(1).findIndex((b, i) => {
+    const a = visibleEdge[i];
+    return a.x === requested.x && b.x === requested.x &&
+      requested.y >= Math.min(a.y, b.y) && requested.y <= Math.max(a.y, b.y);
+  });
+  const canShiftTo = y => y === requested.y || verticalRun !== -1 &&
+    y >= Math.min(visibleEdge[verticalRun].y, visibleEdge[verticalRun + 1].y) &&
+    y <= Math.max(visibleEdge[verticalRun].y, visibleEdge[verticalRun + 1].y);
+  const nearbyBars = direction.y && verticalRun !== -1 ? [
+    [visibleEdge[verticalRun], visibleEdge[verticalRun - 1]],
+    [visibleEdge[verticalRun + 1], visibleEdge[verticalRun + 2]]
+  ].filter(([bend, next]) => next?.y === bend.y &&
+    Math.abs(bend.y - requested.y) <= BRANCH_SNAP &&
+    (next.x - bend.x) * (end.x - bend.x) > 0
+  ).sort(([a], [b]) => Math.abs(a.y - requested.y) - Math.abs(b.y - requested.y)) : [];
+
+  function directPath(start, barriers) {
+    const corner = point(end.x, start.y);
+    const facesPort = direction.y ? direction.y * (start.y - end.y) >= 1 :
+      start.y === end.y && direction.x * (start.x - end.x) > 0;
+    if (!facesPort) return null;
+    if (direction.x) return segmentClear(start, end, [...otherBoxes, ...barriers]) ? [start, end] : null;
+    if (!segmentClear(start, corner, [...obstacles, ...barriers]) ||
+        !segmentClear(corner, end, [...otherBoxes, ...barriers])) return null;
+    return compactPath([start, corner, end]);
+  }
+
+  if (direction.y) {
+    for (const sibling of siblings) {
+      const start = sibling.points[0];
+      const siblingEnd = sibling.points.at(-1);
+      if (!sibling.bus || sibling.port !== config.port || start.x !== requested.x ||
+          Math.abs(start.y - requested.y) > BRANCH_SNAP || !canShiftTo(start.y) ||
+          Math.abs(siblingEnd.y - end.y) > GRID_SIZE ||
+          (siblingEnd.x - start.x) * (end.x - start.x) <= 0) continue;
+      const barriers = branchBarriers(siblings.filter(other => other.bus !== sibling.bus), BRANCH_CLEARANCE);
+      const points = directPath(start, barriers);
+      if (points) return {points, bus:sibling.bus};
     }
   }
-  return {start, points:routeBranch(start, box, config, obstacles)};
+
+  const preferredY = end.y + direction.y * 4;
+  const aligned = Math.abs(preferredY - requested.y) <= BRANCH_SNAP && canShiftTo(preferredY) ? preferredY : requested.y;
+  const clearances = siblings.length ? [BRANCH_CLEARANCE, 2, 0] : [0];
+  for (const clearance of clearances) {
+    const barriers = clearance ? branchBarriers(siblings, clearance) : [];
+    // Reuse an adjoining horizontal run when the branch heads back along it.
+    for (const [bend] of nearbyBars) {
+      const points = directPath(bend, barriers);
+      if (points) return {points, bus:box.id};
+    }
+    const blocked = [...obstacles, ...barriers];
+    const otherObstacles = [...otherBoxes, ...barriers];
+    const boundaryYs = barriers.filter(barrier =>
+      requested.x > barrier.x - 1 && requested.x < barrier.x + barrier.width + 1
+    ).flatMap(barrier => [barrier.y - 1, barrier.y + barrier.height + 1]);
+    const levels = [...new Set([requested.y, aligned, ...boundaryYs])].filter(y =>
+      Math.abs(y - requested.y) <= GRID_SIZE && canShiftTo(y)
+    );
+    let best;
+    let bestScore = Infinity;
+    for (const y of levels) {
+      const start = point(requested.x, y);
+      if (!segmentClear(start, start, blocked)) continue;
+      const direct = directPath(start, barriers);
+      const points = direct || routeBranch(start, box, config, blocked);
+      if (points.length < 2 || !clearPath(points.slice(0, -1), blocked) ||
+          !segmentClear(points.at(-2), end, otherObstacles)) continue;
+      const score = pathLength(points) + points.length * 12 + Math.abs(y - requested.y) * 2;
+      if (score < bestScore) {
+        bestScore = score;
+        best = {points, bus:direct && direction.y && points.length === 3 ? box.id : null};
+      }
+    }
+    if (best) return best;
+  }
+  return {points:routeBranch(requested, box, config, obstacles), bus:null};
+}
+
+function routedBranches(nodes, edges, boxes) {
+  const obstacles = Array.from(boxes.values());
+  const byEdge = new Map();
+  for (const node of nodes) {
+    if (!node.branch) continue;
+    const siblings = byEdge.get(node.branch.edge) || [];
+    siblings.push(node);
+    byEdge.set(node.branch.edge, siblings);
+  }
+  const lines = new Map();
+  for (const [edgeId, siblings] of byEdge) {
+    const edge = edges.get(edgeId);
+    // Route approaches to the top or bottom first, then fit side approaches around them.
+    siblings.sort((a, b) => Math.abs(outward[b.branch.port].y) - Math.abs(outward[a.branch.port].y));
+    const routed = [];
+    for (const {id, branch} of siblings) {
+      const geometry = branchGeometry(edge, boxes.get(id), branch, obstacles, routed);
+      const line = {id, port:branch.port, start:geometry.points[0], ...geometry};
+      routed.push(line);
+      lines.set(id, line);
+    }
+  }
+  return nodes.filter(node => node.branch).map(node => lines.get(node.id));
 }
 
 function routedEdge(parent, child, busY, connection, obstacles) {
@@ -339,23 +581,22 @@ function sharedBusY(parent, children) {
   return (bottom + Math.min(...below, Infinity)) / 2;
 }
 
-function layout(graph, frame = null) {
+function placeBlocks(graph) {
   const children = new Map(graph.nodes.map(node => [node.id, []]));
   const roots = graph.nodes.filter(node => !node.parent && !node.branch);
   for (const node of graph.nodes) if (node.parent) children.get(node.parent).push(node);
-  const labels = new Map(graph.nodes.map(node => [node.id, wrap(node.label)]));
-  const heights = new Map(graph.nodes.map(node => [node.id, Math.max(BOX_HEIGHT, labels.get(node.id).length * 18 + 16)]));
-  const step = Math.ceil((Math.max(BOX_HEIGHT, ...heights.values()) + LEVEL_GAP) / GRID_SIZE) * GRID_SIZE;
+  const blocks = new Map(graph.nodes.map(node => [node.id, blockLabelLayout(node, node.size)]));
+  const labels = new Map(Array.from(blocks, ([id, block]) => [id, block.lines]));
+  const step = Math.ceil((Math.max(BOX_HEIGHT, ...Array.from(blocks.values(), block => block.height)) + LEVEL_GAP) / GRID_SIZE) * GRID_SIZE;
   const widths = new Map();
   const boxes = new Map();
   const edges = new Map();
-  const branches = [];
 
   function getWidth(node) {
     if (!widths.has(node.id)) {
       const kids = children.get(node.id);
       const sum = kids.reduce((width, child) => width + getWidth(child), Math.max(0, kids.length - 1) * COLUMN_GAP);
-      widths.set(node.id, Math.max(BOX_WIDTH, sum));
+      widths.set(node.id, Math.max(blocks.get(node.id).width, sum));
     }
     return widths.get(node.id);
   }
@@ -371,7 +612,8 @@ function layout(graph, frame = null) {
     const center = childBoxes.length
       ? (portAt(childBoxes[0], "top").x + portAt(childBoxes.at(-1), "top").x) / 2
       : left + getWidth(node) / 2;
-    const box = {id:node.id, x:snap(center - BOX_WIDTH / 2), y:top, width:BOX_WIDTH, height:heights.get(node.id), depth};
+    const {width, height} = blocks.get(node.id);
+    const box = {id:node.id, x:snap(center - width / 2), y:top, width, height, depth};
     result.set(node.id, box);
     return box;
   }
@@ -387,6 +629,16 @@ function layout(graph, frame = null) {
 
   let offset = 0;
   for (const root of roots) {
+    if (root.rootPosition) {
+      const group = new Map();
+      const box = place(root, 0, root.rootPosition.y, 0, group);
+      const dx = root.rootPosition.x - box.x;
+      for (const member of group.values()) {
+        member.x += dx;
+        boxes.set(member.id, member);
+      }
+      continue;
+    }
     place(root, offset, 0, 0, boxes);
     offset += getWidth(root) + COLUMN_GAP * 2;
   }
@@ -431,7 +683,7 @@ function layout(graph, frame = null) {
     waiting = waiting.filter(node => !completed.has(node.id));
   }
 
-  const pinned = graph.nodes.filter(node => node.position);
+  const pinned = graph.nodes.filter(node => node.position || node.rootPosition);
   const occupied = [];
   for (const node of pinned) {
     const box = Object.assign(boxes.get(node.id), node.position);
@@ -446,8 +698,13 @@ function layout(graph, frame = null) {
       clearBoxPosition(box, [...occupied, ...automatic.filter(other => other !== box)]);
     }
   }
+  return {boxes, children, roots, labels};
+}
+
+function layout(graph, frame = null) {
+  const {boxes, children, roots, labels} = placeBlocks(graph);
   const obstacles = Array.from(boxes.values());
-  edges.clear();
+  const edges = new Map();
   for (const [id, kids] of children) {
     if (!kids.length) continue;
     const parent = boxes.get(id);
@@ -456,14 +713,18 @@ function layout(graph, frame = null) {
       edges.set(child.id, routedEdge(parent, boxes.get(child.id), busY, child.connection, obstacles));
     }
   }
-  for (const node of graph.nodes.filter(node => node.branch)) {
-    const config = node.branch;
-    branches.push({id:node.id, ...branchGeometry(edges.get(config.edge), boxes.get(node.id), config, obstacles)});
-  }
+  const branches = routedBranches(graph.nodes, edges, boxes);
   const points = [
     ...Array.from(boxes.values(), box => [point(box.x, box.y), point(box.x + box.width, box.y + box.height)]).flat(),
     ...Array.from(edges.values()).flatMap(edge => edge.points),
-    ...branches.flatMap(branch => branch.points)
+    ...branches.flatMap(branch => branch.points),
+    ...(graph.frames ?? []).flatMap(frame => {
+      const {x, y, width, height} = frame;
+      const corners = [point(x, y), point(x + width, y + height)];
+      const label = frameLabelPosition(frame, boxes);
+      if (label) corners.push(point(label.x, label.y - label.size), point(label.x + label.width, label.y));
+      return corners;
+    })
   ];
   const x = frame?.x ?? PADDING - Math.floor(Math.min(0, ...points.map(p => p.x)) / GRID_SIZE) * GRID_SIZE;
   const y = frame?.y ?? PADDING - Math.floor(Math.min(0, ...points.map(p => p.y)) / GRID_SIZE) * GRID_SIZE;
@@ -484,6 +745,52 @@ function layout(graph, frame = null) {
 function pathD(points) {
   return points.map(({x, y}, i) => (i ? "L" : "M") + x + " " + y).join(" ");
 }
+
+function wireStrokes(lines) {
+  const horizontal = new Map(), vertical = new Map();
+  return lines.map(({points}) => {
+    const paths = [];
+    for (let i = 1; i < points.length; i++) {
+      const a = points[i - 1], b = points[i];
+      if (!distance(a, b)) continue;
+      const across = a.y === b.y;
+      const [from, to] = across ? [a.x, b.x] : [a.y, b.y];
+      const row = across ? a.y : a.x;
+      const index = across ? horizontal : vertical;
+      if (!index.has(row)) index.set(row, []);
+      const drawn = index.get(row);
+      const min = Math.min(from, to), max = Math.max(from, to);
+      const spans = [];
+      let start = min;
+      let first = drawn.findIndex(([, end]) => end >= min);
+      if (first === -1) first = drawn.length;
+      let last = first;
+      // Keep sorted, merged intervals for the portions already painted on this axis.
+      while (last < drawn.length && drawn[last][0] <= max) {
+        const [coveredStart, coveredEnd] = drawn[last++];
+        if (start < coveredStart) spans.push([start, coveredStart]);
+        start = Math.max(start, coveredEnd);
+      }
+      if (start < max) spans.push([start, max]);
+      const combinedStart = Math.min(min, drawn[first]?.[0] ?? min);
+      drawn.splice(first, last - first, [combinedStart, Math.max(start, max)]);
+      if (from > to) spans.reverse();
+      for (const [low, high] of spans) {
+        const [begin, end] = from < to ? [low, high] : [high, low];
+        const p = across ? point(begin, row) : point(row, begin);
+        const q = across ? point(end, row) : point(row, end);
+        const path = paths.at(-1);
+        if (!path || distance(path.at(-1), p)) paths.push([p, q]);
+        else path.push(q);
+      }
+    }
+    return paths.map(pathD).join(" ");
+  });
+}
+
+function branchJunctions(branches) {
+  return [...new Map(branches.map(({start}) => [start.x + ":" + start.y, start])).values()];
+}
 let graph = loadGraph();
 let selected = graph.nodes.find(node => node.id === "board")?.id ?? graph.nodes[0]?.id ?? null;
 let drawing;
@@ -493,6 +800,7 @@ let pending = null;
 let pendingPort = null;
 let chosenWire = null;
 let wireEdit = null;
+let selectedFrame = null;
 let drag = null;
 let suppressDragClick = false;
 let zoom = 1;
@@ -521,10 +829,11 @@ function save() {
   ui["save-status"].title = saveError ? "ファイルメニューから編集用データを保存できます" : "このブラウザに保存しています";
 }
 
-function commit(next, {select = selected, keepFields = false, merge = null} = {}) {
+function commit(next, {select = selected, frame = selectedFrame, keepFields = false, merge = null} = {}) {
+  if (drag?.resize) stopDrag({pointerId:drag.id}, true);
   if (JSON.stringify(next) !== JSON.stringify(graph)) {
     if (!merge || mergeControl !== merge) {
-      undo.push({graph, selected});
+      undo.push({graph, selected, selectedFrame});
       if (undo.length > 80) undo.shift();
     }
     mergeControl = merge;
@@ -533,15 +842,17 @@ function commit(next, {select = selected, keepFields = false, merge = null} = {}
     save();
   }
   selected = select;
+  selectedFrame = frame;
   render({keepFields});
 }
 
 function undoRedo(back) {
+  if (drag?.frameDrag || drag?.resize) stopDrag({pointerId:drag.id}, true);
   const from = back ? undo : redo;
   const to = back ? redo : undo;
   if (!from.length) return;
-  to.push({graph, selected});
-  ({graph, selected} = from.pop());
+  to.push({graph, selected, selectedFrame});
+  ({graph, selected, selectedFrame} = from.pop());
   mergeControl = null;
   pending = null;
   pendingPort = null;
@@ -555,9 +866,12 @@ function updateNode(id, fields, options) {
   commit({...graph, nodes:graph.nodes.map(node => node.id === id ? {...node, ...fields} : node)}, options);
 }
 
+function getNewId(prefix) {
+  return prefix + (globalThis.crypto?.randomUUID?.() || Date.now().toString(36) + Math.random().toString(36).slice(2));
+}
+
 function getNewNode(label, parent = null, branch = null) {
-  const id = "b-" + (globalThis.crypto?.randomUUID?.() || Date.now().toString(36) + Math.random().toString(36).slice(2));
-  return {id, label, detail:"", parent, branch};
+  return {id:getNewId("b-"), label, detail:"", parent, branch};
 }
 
 function clearInactiveEdges(nextNodes) {
@@ -568,9 +882,20 @@ function clearInactiveEdges(nextNodes) {
 function addBlock(parent = null, branch = null) {
   const label = branch ? "新しい分岐" : graph.nodes.length ? (parent ? "下位ブロック" : "新しいブロック") : "最上位ブロック";
   const node = getNewNode(label, parent, branch);
+  if (!parent && !branch && drawing.boxes.size) {
+    const boxes = Array.from(drawing.boxes.values());
+    const left = Math.min(...boxes.map(box => box.x));
+    const right = Math.max(...boxes.map(box => box.x + box.width));
+    const bottom = Math.max(...boxes.map(box => box.y + box.height));
+    node.rootPosition = point(
+      snap((left + right - BOX_WIDTH) / 2 - drawing.origin.x),
+      Math.ceil((bottom + LEVEL_GAP - drawing.origin.y) / GRID_SIZE) * GRID_SIZE
+    );
+  }
+  const next = {...graph, nodes:[...graph.nodes, node]};
   pending = null;
   setMode("select", false);
-  commit({...graph, nodes:[...graph.nodes, node]}, {select:node.id});
+  commit(node.rootPosition ? keepBlockPositions(next) : next, {select:node.id});
   reveal(node.id);
   focusName();
 }
@@ -591,16 +916,47 @@ function connectionProblem(source, parent, branch, replace = false) {
   return "";
 }
 
+function keepBlockPositions(next, resized) {
+  const retained = new Set();
+  for (;;) {
+    const {boxes} = placeBlocks(next);
+    const previousCount = retained.size;
+    const nextNodes = next.nodes.map(node => {
+      if (retained.has(node.id)) return node;
+      const before = drawing.boxes.get(node.id);
+      if (!before) return node;
+      const after = boxes.get(node.id);
+      const position = node.id === resized?.id ? point(resized.x, resized.y) :
+        point(before.x - drawing.origin.x, before.y - drawing.origin.y);
+      if (position.x === after.x && position.y === after.y) return node;
+      retained.add(node.id);
+      return {...node, position};
+    });
+    if (retained.size === previousCount) return next;
+    // Keeping one box in place can change how automatic boxes avoid overlaps.
+    next = {...next, nodes:nextNodes};
+  }
+}
+
 function connectBlock(source, parent, branch = null, connection = null, {replace = false} = {}) {
   const problem = connectionProblem(source, parent, branch, replace);
   if (problem) {
     notify(problem);
     return false;
   }
-  const nextNodes = graph.nodes.map(node => node.id === source ? {...node, parent, branch, connection:parent ? connection : null} : node);
-  pending = null;
+  const existing = nodes.get(source);
+  const previous = existing.connection || defaultConnection;
+  const nextPorts = connection || defaultConnection;
+  const samePorts = parent && parent === existing.parent &&
+    previous.childPort === nextPorts.childPort && previous.parentPort === nextPorts.parentPort;
+  const sameBranch = branch && existing.branch && Object.keys(branch).every(key => branch[key] === existing.branch[key]);
+  const nextNodes = graph.nodes.map(node =>
+    node.id === source ? {...node, parent, branch, connection:parent ? connection : null,
+      rootPosition:parent || branch ? undefined : node.rootPosition} : node
+  );
+  const next = replace && (samePorts || sameBranch) ? graph : keepBlockPositions({...graph, nodes:clearInactiveEdges(nextNodes)});
   setMode("select", false);
-  commit({...graph, nodes:clearInactiveEdges(nextNodes)}, {select:source});
+  commit(next, {select:source});
   reveal(source);
   return true;
 }
@@ -626,26 +982,42 @@ function cutWire() {
   });
   chosenWire = null;
   wireEdit = null;
-  commit({...graph, nodes:nextNodes}, {select:id});
+  commit(keepBlockPositions({...graph, nodes:nextNodes}), {select:id});
   notify("線を切断しました。");
 }
 
 function setMode(next, redraw = true) {
+  if (drag) stopDrag({pointerId:drag.id}, true);
   mode = next;
   pending = null;
   pendingPort = null;
   chosenWire = null;
   wireEdit = null;
+  selectedFrame = null;
   if (redraw) render();
+}
+
+function updateCanvasTool(rewire = wireEdit) {
+  ui.viewport.dataset.mode = rewire ? "rewire" : mode;
+  ui.viewport.toggleAttribute("data-wire-junction", rewire?.wireEnd === "junction");
+  ui.viewport.toggleAttribute("data-wiring", mode === "connect" && !!pending);
+  for (const box of ui.boxes.querySelectorAll("[data-node]")) {
+    const showPorts = rewire ? rewire.wireEnd === "parent" ||
+      rewire.wireEnd !== "junction" && rewire.source === box.dataset.node : mode === "connect";
+    box.classList.toggle("port-targets", showPorts);
+    for (const port of box.querySelectorAll("[data-handle]")) port.tabIndex = showPorts ? 0 : -1;
+  }
 }
 
 function selectBlock(id) {
   chosenWire = null;
   wireEdit = null;
+  selectedFrame = null;
   selected = id;
-  ui.viewport.dataset.mode = mode;
+  updateCanvasTool();
   ui.tree.innerHTML = treeContent();
   renderInspector();
+  renderFrames();
   renderWires();
   renderWireControls();
   setHint();
@@ -655,24 +1027,24 @@ function selectBlock(id) {
     box.classList.toggle("active", active);
     box.classList.toggle("pending", waiting);
     for (const port of box.querySelectorAll("[data-handle]")) {
-      port.classList.remove("wire-choice", "snap-target");
-      port.tabIndex = active || mode === "connect" ? 0 : -1;
+      port.classList.remove("snap-target");
       port.setAttribute("aria-pressed", waiting && port.dataset.handle === pendingPort);
     }
   }
 }
 
-function focusName() {
+function focusName({allowNarrow = false} = {}) {
   const input = ui.properties.querySelector("#node-label");
-  if (input && matchMedia("(min-width: 571px)").matches) {
-    input.focus({preventScroll:true});
+  const wide = matchMedia("(min-width: 571px)").matches;
+  if (input && (wide || allowNarrow)) {
+    input.focus({preventScroll:wide});
     input.select();
   }
 }
 
 function reveal(id) {
   const box = drawing.boxes.get(id);
-  if (!box || autoFit) return;
+  if (!box) return;
   const v = ui.viewport.getBoundingClientRect();
   const world = ui.world.getBoundingClientRect();
   const x = world.left + (box.x + box.width / 2) * zoom;
@@ -704,7 +1076,19 @@ function treeContent() {
 
 function renderInspector() {
   const node = nodes.get(selected);
+  ui["inspector-title"].textContent = selectedFrame ? "点線枠の設定" : "ブロック設定";
   ui["inspector-type"].textContent = !node ? "" : node.branch ? "分岐" : node.parent ? "階層" : "最上位";
+  if (selectedFrame) {
+    const frame = graph.frames.find(frame => frame.id === selectedFrame);
+    ui.properties.innerHTML = '<label class="field"><span>名前（任意）</span><input id="frame-label" type="text" maxlength="' +
+      FRAME_LABEL_LIMIT + '" value="' + escapeHTML(frame?.label ?? "") + '" autocomplete="off"></label>' +
+      '<label class="field"><span>文字サイズ（px）</span><input id="frame-label-size" type="number" min="' +
+      MIN_FRAME_LABEL_SIZE + '" max="' + MAX_FRAME_LABEL_SIZE + '" step="1" value="' +
+      (frame?.labelSize ?? DEFAULT_FRAME_LABEL_SIZE) + '"></label>' +
+      '<div class="inspector-actions"><button type="button" class="button delete-button" data-action="delete-frame">' +
+      icon("trash") + '点線枠を削除</button></div>';
+    return;
+  }
   if (!node) {
     ui.properties.innerHTML = '<p class="selected-tip">' + icon("info") + '図または構成一覧でブロックを選ぶと、名前やつながり方を編集できます。</p>';
     return;
@@ -712,8 +1096,22 @@ function renderInspector() {
   const option = (value, label, current) =>
     '<option value="' + value + '"' + (value === current ? ' selected' : '') + '>' + escapeHTML(label) + '</option>';
   const parentOptions = graph.nodes.filter(item => !dependsOn(nodes, item.id, node.id)).map(item => option(item.id, item.label, node.parent));
-  let fields = '<label class="field"><span>名前</span><input id="node-label" type="text" value="' +
-    escapeHTML(node.label) + '" maxlength="100" autocomplete="off"></label>';
+  const box = drawing.boxes.get(node.id);
+  let fields = '<div class="field"><span><label for="node-label">名前</label></span><div class="name-controls">' +
+    '<input id="node-label" type="text" value="' + escapeHTML(node.label) + '" maxlength="100" autocomplete="off">' +
+    '<button type="button" class="button" data-action="toggle-bold" aria-pressed="' + (node.bold === true) + '">太字</button>' +
+    '<button type="button" class="button" data-action="toggle-vertical" aria-pressed="' + (node.verticalLabel === true) + '">縦書き</button>' +
+    '</div></div>' +
+    '<div class="field"><span><label for="node-color">背景色</label></span><div class="color-controls">' +
+    '<input id="node-color" type="color" value="' + (node.backgroundColor || DEFAULT_BLOCK_COLOR) + '">' +
+    '<button type="button" class="button" data-action="reset-node-color"' + (node.backgroundColor ? '' : ' disabled') + '>白に戻す</button>' +
+    '</div></div>' +
+    '<div class="size-controls">' +
+    '<label class="field"><span>幅（px）</span><input id="node-width" type="number" min="' + MIN_BLOCK_WIDTH +
+    '" max="' + MAX_BLOCK_SIZE + '" step="1" value="' + box.width + '"></label>' +
+    '<label class="field"><span>高さ（px）</span><input id="node-height" type="number" min="' + MIN_BLOCK_HEIGHT +
+    '" max="' + MAX_BLOCK_SIZE + '" step="1" value="' + box.height + '"></label>' +
+    '<button type="button" class="button" data-action="reset-node-size"' + (node.size ? '' : ' disabled') + '>標準の大きさに戻す</button></div>';
   if (node.branch) {
     const {edge, side, port, segment, at} = node.branch;
     const available = graph.nodes.filter(item => item.parent && !dependsOn(nodes, item.id, node.id));
@@ -745,59 +1143,166 @@ function renderInspector() {
   ui.properties.innerHTML = fields;
 }
 
-function renderWires(scene = drawing) {
-  let visible = "";
+function syncBlockSizeFields() {
+  const box = drawing.boxes.get(selected);
+  if (!box || !byId("node-width")) return;
+  byId("node-width").value = box.width;
+  byId("node-height").value = box.height;
+  ui.properties.querySelector('[data-action="reset-node-size"]').disabled = !nodes.get(selected).size;
+}
+
+function frameRectAttributes({x, y, width, height}, origin) {
+  return 'x="' + (x + origin.x) + '" y="' + (y + origin.y) + '" width="' + width + '" height="' + height + '"';
+}
+
+function frameLabelPosition(frame, boxes, origin = {x:0, y:0}) {
+  if (!frame.label) return null;
+  const size = frame.labelSize ?? DEFAULT_FRAME_LABEL_SIZE;
+  measure.font = "600 " + size + "px " + chartFontFamily;
+  const width = Math.ceil(measure.measureText(frame.label).width);
+  const borderText = {x:frame.x + origin.x + FRAME_LABEL_INSET - 5,
+    y:frame.y + origin.y - size / 2, width:width + 10, height:size};
+  const onBorder = width + 2 * FRAME_LABEL_INSET <= frame.width &&
+    !Array.from(boxes.values()).some(box => rectsOverlap(borderText, box, 0));
+  return {
+    x:frame.x + (onBorder ? FRAME_LABEL_INSET : 0),
+    y:frame.y - (onBorder ? 0 : size),
+    width, size, onBorder
+  };
+}
+
+function frameArtwork(frame, {boxes, origin}, {hideLabel = false} = {}) {
+  const label = frameLabelPosition(frame, boxes, origin);
+  const stroke = 'class="frame-outline" fill="none" stroke="#555" stroke-width="1.75" stroke-dasharray="1 5" stroke-linecap="round" aria-hidden="true"';
+  let outline = '<rect ' + frameRectAttributes(frame, origin) + ' ' + stroke + '/>';
+  if (!label) return {outline, caption:""};
+  const textX = label.x + origin.x;
+  const textY = label.y + origin.y;
+  if (label.onBorder) {
+    const x = frame.x + origin.x;
+    const farX = x + frame.width;
+    const farY = textY + frame.height;
+    const d = "M" + (textX + label.width + 5) + " " + textY + "H" + farX + "V" + farY +
+      "H" + x + "V" + textY + "H" + (textX - 5);
+    outline = '<path d="' + d + '" ' + stroke + '/>';
+  }
+  const caption = '<text class="frame-label" x="' + textX + '" y="' + textY + '" fill="#222" font-size="' +
+    label.size + '" font-weight="600" dominant-baseline="central" xml:space="preserve"' +
+    ' paint-order="stroke" stroke="white" stroke-width="3" stroke-linejoin="round"' +
+    (hideLabel ? ' aria-hidden="true"' : "") + '>' + escapeHTML(frame.label) + '</text>';
+  return {outline, caption};
+}
+
+function renderFrames(scene = drawing) {
+  const focus = document.activeElement?.dataset.frame;
+  const {origin, width, height} = scene;
+  const editable = mode === "select" && !wireEdit;
+  const handles = [];
+  const captions = [];
+  for (const layer of [ui.frames, ui["frame-grips"]]) {
+    layer.setAttribute("width", width);
+    layer.setAttribute("height", height);
+  }
+  const outlines = graph.frames.map((frame, index) => {
+    const {id, x, y, width, height} = frame;
+    const active = editable && id === selectedFrame;
+    if (active) {
+      for (const [corner, dx, dy] of [["nw", 0, 0], ["ne", width, 0], ["sw", 0, height], ["se", width, height]]) {
+        const grip = frameRectAttributes({x:x + dx - 4, y:y + dy - 4, width:8, height:8}, origin);
+        handles.push('<rect class="frame-grip" ' + grip + '/><rect class="frame-grip-hit" data-frame="' + id +
+          '" data-frame-corner="' + corner + '" ' + grip + '/>');
+      }
+    }
+    const rect = frameRectAttributes(frame, origin);
+    const name = frame.label ? "点線枠 " + frame.label : "点線枠 " + (index + 1);
+    const {outline, caption} = frameArtwork(frame, scene, {hideLabel:editable});
+    if (caption) captions.push('<g data-frame-caption="' + id + '">' + caption + '</g>');
+    return '<g class="chart-frame' + (active ? ' active-frame' : '') + '">' +
+      outline +
+      (editable ? '<rect class="frame-hit" data-frame="' + id + '" ' + rect + ' role="button" tabindex="0" aria-label="' +
+        escapeHTML(name) + '" aria-pressed="' + active + '"/>' : '') + '</g>';
+  }).join("");
+  ui.frames.innerHTML = outlines + '<g class="frame-preview" id="frame-preview" aria-hidden="true" hidden></g>';
+  ui["frame-grips"].innerHTML = captions.join("") + '<g id="frame-preview-caption" aria-hidden="true"></g>' +
+    '<g id="frame-handles" aria-hidden="true">' + handles.join("") + '</g>';
+  if (focus && editable) focusFrame(focus);
+}
+
+function renderWires(scene = drawing, movingWire = null) {
+  const lines = [...scene.edges.values(), ...scene.branches];
+  const activeId = chosenWire?.id ?? (nodes.get(selected)?.branch ? selected : null);
+  const active = lines.find(line => line.id === activeId);
+  const normal = lines.filter(line => line !== active);
+  const moving = normal.findIndex(line => line.id === movingWire);
+  // During rewiring, leave shared portions visible on the other connections.
+  if (moving !== -1) normal.push(...normal.splice(moving, 1));
+  const wire = (id, d, highlighted = false) => '<path class="wire' +
+    (scene.edges.has(id) ? '' : ' branch-wire') + (highlighted ? ' active-wire' : '') +
+    '" data-line-id="' + id + '" d="' + d + '"/>';
+  const visible = wireStrokes(normal).map((d, i) => wire(normal[i].id, d)).join("");
   let targets = "";
-  for (const edge of scene.edges.values()) {
-    const line = pathD(edge.points);
-    visible += '<path class="wire' + (chosenWire?.id === edge.id ? ' active-wire' : '') + '" data-line-id="' + edge.id + '" d="' + line + '"/>';
-    targets += '<path class="wire-hit" data-edge="' + edge.id + '" d="' + line + '"/>';
+  for (const {id, points} of lines) {
+    targets += '<path class="wire-hit' + (scene.edges.has(id) ? '' : ' branch-hit') +
+      '" data-edge="' + id + '" d="' + pathD(points) + '"/>';
   }
-  for (const branch of scene.branches) {
-    const active = branch.id === selected || chosenWire?.id === branch.id ? " active-wire" : "";
-    visible += '<path class="wire branch-wire' + active + '" data-line-id="' + branch.id + '" d="' + pathD(branch.points) + '"/>' +
-      '<circle class="junction" cx="' + branch.start.x + '" cy="' + branch.start.y + '" r="2.9"/>';
-    targets += '<path class="wire-hit branch-hit" data-edge="' + branch.id + '" d="' + pathD(branch.points) + '"/>';
-  }
+  const junctions = branchJunctions(scene.branches).map(({x, y}) =>
+    '<circle class="junction" cx="' + x + '" cy="' + y + '" r="2.9"/>'
+  ).join("");
   ui.wires.setAttribute("viewBox", "0 0 " + scene.width + " " + scene.height);
   ui.wires.setAttribute("width", scene.width);
   ui.wires.setAttribute("height", scene.height);
-  ui.wires.innerHTML = visible + targets + '<path class="preview-wire" id="preview-wire" d=""/>';
+  ui.wires.innerHTML = visible + (active ? wire(active.id, pathD(active.points), true) : '') +
+    junctions + targets + '<path class="preview-wire" id="preview-wire" d=""/>';
+}
+
+function wireEnds(id) {
+  const edge = drawing.edges.get(id);
+  if (edge) return [
+    [edge.points[0], "parent", "上位ブロック側の接続位置を変更"],
+    [edge.points.at(-1), "child", "下位ブロック側の接続位置を変更"]
+  ];
+  const branch = drawing.branches.find(item => item.id === id);
+  return branch ? [
+    [branch.start, "junction", "分岐点を移動"],
+    [branch.points.at(-1), "branch", "分岐先の接続位置を変更"]
+  ] : [];
 }
 
 function renderWireControls() {
-  const line = chosenWire && (drawing.edges.get(chosenWire.id) || drawing.branches.find(item => item.id === chosenWire.id));
+  const ends = chosenWire ? wireEnds(chosenWire.id) : [];
   const button = ui["cut-wire"];
   const grips = ui["wire-grips"];
-  button.hidden = !line;
+  button.hidden = !ends.length;
   grips.innerHTML = "";
-  if (!line) return;
+  if (!ends.length) return;
   button.style.left = chosenWire.point.x + "px";
   button.style.top = Math.max(35, chosenWire.point.y - 9) + "px";
-  const ends = line.start
-    ? [[line.start, "junction", "分岐点を移動"], [line.points.at(-1), "branch", "分岐先の接続位置を変更"]]
-    : [[line.points[0], "parent", "上位ブロック側の接続位置を変更"], [line.points.at(-1), "child", "下位ブロック側の接続位置を変更"]];
   grips.innerHTML = ends.map(([position, side, label]) => '<button type="button" class="wire-grip" data-wire-end="' +
     side + '" style="left:' + position.x + 'px;top:' + position.y + 'px" title="' + label +
     '（クリックまたはドラッグ）" aria-label="' + label + '" aria-pressed="' + (wireEdit?.wireEnd === side) + '"></button>').join("");
 }
 
 function renderBoxes() {
-  const wireNode = nodes.get(chosenWire?.id);
+  const resizeGrips = Object.entries(blockResizeGrips).map(([direction, label]) =>
+    '<span class="node-resize" data-node-resize="' + direction + '" title="' + label + 'から大きさを変更" aria-hidden="true"></span>'
+  ).join("");
   ui.boxes.innerHTML = graph.nodes.map(node => {
     const box = drawing.boxes.get(node.id);
     if (!box) return "";
     const className = ["node", selected === node.id && "active", pending === node.id && "pending", !node.parent && !node.branch && "root"].filter(Boolean).join(" ");
-    const wirePort = wireNode && (wireNode.id === node.id || wireNode.parent === node.id);
-    const canTab = node.id === selected || mode === "connect" || wirePort || wireEdit?.wireEnd === "parent";
-    const connectors = Object.entries(ports).map(([key, label]) =>
-      '<button type="button" class="port port-' + key + (wirePort ? ' wire-choice' : '') + '" data-handle="' + key +
-      '" aria-pressed="' + (pending === node.id && pendingPort === key) + '" aria-label="' +
-      escapeHTML(node.label + "の" + label + "の接続点") + '" tabindex="' + (canTab ? "0" : "-1") + '"></button>'
-    ).join("");
-    return '<div class="' + className + '" data-node="' + node.id + '" style="left:' + box.x + 'px;top:' + box.y + 'px;width:' + box.width + 'px;height:' + box.height + 'px">' +
-      '<button type="button" class="node-label" data-box aria-label="' + escapeHTML(node.label) + '" title="' + escapeHTML(node.label) + '">' +
-      escapeHTML(drawing.labels.get(node.id).join("\n")) + '</button>' + connectors + '</div>';
+    const connectors = Object.entries(ports).map(([key, label]) => {
+      const description = escapeHTML(node.label + "の" + label + "の接続点");
+      return '<button type="button" class="port port-' + key + '" data-handle="' + key +
+        '" aria-pressed="' + (pending === node.id && pendingPort === key) + '" aria-label="' + description +
+        '" title="' + description + '" tabindex="-1"></button>';
+    }).join("");
+    const colors = node.backgroundColor
+      ? ';--block-background:' + node.backgroundColor + ';--block-text:' + blockTextColor(node.backgroundColor)
+      : '';
+    const label = editorBlockLabel(node, box, drawing.labels.get(node.id));
+    return '<div class="' + className + '" data-node="' + node.id + '" style="left:' + box.x + 'px;top:' + box.y + 'px;width:' + box.width + 'px;height:' + box.height + 'px' + colors + '">' +
+      '<button type="button" class="node-label" data-box aria-label="' + escapeHTML(node.label) + '" title="' + escapeHTML(node.label) +
+      '" style="font-weight:' + labelWeight(node) + '">' + label + '</button>' + resizeGrips + connectors + '</div>';
   }).join("");
 }
 
@@ -807,6 +1312,7 @@ function resizeWorld() {
   ui.diagram.style.width = drawing.width + "px";
   ui.diagram.style.height = drawing.height + "px";
   ui.diagram.style.transform = "scale(" + zoom + ")";
+  ui.diagram.style.setProperty("--canvas-zoom", zoom);
   ui["zoom-value"].textContent = Math.round(zoom * 100) + "％";
   alignGrid();
 }
@@ -821,7 +1327,7 @@ function alignGrid() {
 }
 
 function fit() {
-  if (!drawing || !ui.viewport.clientWidth) return;
+  if (!drawing || !ui.viewport.clientWidth || drag?.resize) return;
   autoFit = true;
   const width = ui.viewport.clientWidth;
   const height = ui.viewport.clientHeight;
@@ -833,6 +1339,7 @@ function fit() {
 }
 
 function zoomBy(change) {
+  if (drag?.resize) stopDrag({pointerId:drag.id}, true);
   const previous = zoom;
   const viewport = ui.viewport.getBoundingClientRect();
   const world = ui.world.getBoundingClientRect();
@@ -849,7 +1356,9 @@ function setHint() {
   const wire = nodes.get(chosenWire?.id);
   ui.hint.textContent = wireEdit ? wireEditHint(wireEdit.wireEnd) :
     wire ? wire.label + "の線を選択中。黒い端点をクリックまたはドラッグ。" :
-    pending ? "つなぎ先の丸や、分岐元の線を選んでください。" : hints[mode];
+    selectedFrame && mode === "select" ? "点線をドラッグで移動。四隅をドラッグで大きさを変更できます。" :
+    selected && mode === "select" ? "箱の中をドラッグで移動、四角でサイズ変更。新しい線は「接続」（C）。" :
+    pending ? "上位の箱の青い丸か、分岐元にする線を選んでください。" : hints[mode];
 }
 
 function render({keepFields = false} = {}) {
@@ -859,13 +1368,13 @@ function render({keepFields = false} = {}) {
   const nodeFocus = active?.hasAttribute("data-box") ? active.closest("[data-node]").dataset.node : null;
   nodes = indexNodes(graph);
   if (!nodes.has(selected)) selected = null;
+  if (selected || mode !== "select" || !graph.frames.some(frame => frame.id === selectedFrame)) selectedFrame = null;
   drawing = layout(graph);
   if (document.activeElement !== ui["project-title"]) ui["project-title"].value = graph.title;
   ui.count.textContent = graph.nodes.length + " ブロック";
   ui.tree.innerHTML = treeContent();
-  ui.empty.hidden = !!graph.nodes.length;
-  ui.world.hidden = !graph.nodes.length;
-  ui.viewport.dataset.mode = wireEdit ? "connect" : mode;
+  ui.empty.hidden = !!(graph.nodes.length || graph.frames.length) || mode === "frame";
+  ui.world.hidden = !ui.empty.hidden;
   for (const tool of document.querySelectorAll(".tool[data-mode]")) {
     const active = tool.dataset.mode === mode;
     tool.classList.toggle("active", active);
@@ -875,9 +1384,12 @@ function render({keepFields = false} = {}) {
   for (const [action, list] of [["undo", undo], ["redo", redo]]) {
     document.querySelector('[data-action="' + action + '"]').disabled = !list.length;
   }
-  if (!keepFields) renderInspector();
+  if (keepFields) syncBlockSizeFields();
+  else renderInspector();
+  renderFrames();
   renderWires();
   renderBoxes();
+  updateCanvasTool();
   renderWireControls();
   if (autoFit) fit();
   else resizeWorld();
@@ -947,20 +1459,55 @@ function pickBox(id, port = null) {
   }
 }
 
-function clickPort(id, port) {
-  if (mode !== "connect") {
-    setMode("connect", false);
-    pending = id;
-    pendingPort = port;
-    selected = id;
-    render();
-  } else pickBox(id, port);
+function blockBounds(id) {
+  const {x, y, width, height} = drawing.boxes.get(id);
+  return {id, x:x - drawing.origin.x, y:y - drawing.origin.y, width, height};
+}
+
+function canPlaceBlock(bounds) {
+  const box = {...bounds, x:bounds.x + drawing.origin.x, y:bounds.y + drawing.origin.y};
+  return Array.from(drawing.boxes.values()).every(other => other.id === box.id || !rectsOverlap(box, other, 6));
 }
 
 function canMove(id, position) {
-  const box = drawing.boxes.get(id);
-  const moved = {...box, x:position.x + drawing.origin.x, y:position.y + drawing.origin.y};
-  return Array.from(drawing.boxes.values()).every(other => other.id === id || !rectsOverlap(moved, other, 6));
+  return canPlaceBlock({...blockBounds(id), ...position});
+}
+
+function trackPlacementPointer(gesture, event) {
+  const previous = gesture.pointer;
+  const travel = Math.hypot(event.clientX - previous.clientX, event.clientY - previous.clientY);
+  // Releasing without moving keeps the placement shown in the preview.
+  if (travel) gesture.speed = travel / Math.max(8, event.timeStamp - previous.timeStamp);
+  gesture.pointer = event;
+}
+
+function placementSnapScale({speed}, altKey) {
+  if (altKey) return 0;
+  return clamp((SNAP_RELEASE_SPEED - speed) / (SNAP_RELEASE_SPEED - SNAP_FULL_SPEED), 0, 1) / Math.max(1, zoom);
+}
+
+function nearbySnapOffset(offset, range) {
+  return Math.abs(offset) <= range ? offset : null;
+}
+
+function closestSnapOffset(first, second) {
+  if (first === null) return second;
+  if (second === null) return first;
+  return Math.abs(first) <= Math.abs(second) ? first : second;
+}
+
+function blockSnapOffset(box, axis, range) {
+  const dimension = axis === "x" ? "width" : "height";
+  let closest = null;
+  for (const other of drawing.boxes.values()) {
+    if (other.id === box.id) continue;
+    const edgeOffset = other[axis] - drawing.origin[axis] - box[axis];
+    const spanDifference = other[dimension] - box[dimension];
+    for (const offset of [edgeOffset, edgeOffset + spanDifference / 2, edgeOffset + spanDifference]) {
+      closest = closestSnapOffset(closest, nearbySnapOffset(offset, range));
+    }
+  }
+  return Math.round(closest ?? nearbySnapOffset(snap(box[axis]) - box[axis], range) ?? 0);
 }
 
 function pinBlock(id, position) {
@@ -980,21 +1527,263 @@ function pinBlock(id, position) {
   reveal(id);
 }
 
+function fittingLabelInlineSize(node, from, to, availableCrossSize) {
+  let low = from;
+  let high = to;
+  if (labelCrossSize(wrapLabel(node, low)) <= availableCrossSize(low)) return low;
+  while (low < high) {
+    const size = Math.floor((low + high) / 2);
+    if (labelCrossSize(wrapLabel(node, size)) <= availableCrossSize(size)) high = size;
+    else low = size + 1;
+  }
+  return low;
+}
+
+function snapBlockDimension(value, start, min, max, range) {
+  const raw = clamp(Math.round(value), min, max);
+  const snapped = start + Math.round((raw - start) / BLOCK_RESIZE_STEP) * BLOCK_RESIZE_STEP;
+  return snapped >= min && snapped <= max && nearbySnapOffset(snapped - raw, range) !== null ? snapped : raw;
+}
+
+function resizedBlock(box, direction, dx, dy, {proportional = false, snapRange = 0} = {}) {
+  const horizontal = direction.includes("w") ? -1 : direction.includes("e") ? 1 : 0;
+  const vertical = direction.includes("n") ? -1 : direction.includes("s") ? 1 : 0;
+  const node = nodes.get(box.id);
+  const startInline = node.verticalLabel ? box.height : box.width;
+  const startCross = node.verticalLabel ? box.width : box.height;
+  const minInline = node.verticalLabel ? MIN_BLOCK_HEIGHT : MIN_BLOCK_WIDTH;
+  const minCross = node.verticalLabel ? MIN_BLOCK_WIDTH : MIN_BLOCK_HEIGHT;
+  const inlineDelta = node.verticalLabel ? vertical * dy : horizontal * dx;
+  const crossDelta = node.verticalLabel ? horizontal * dx : vertical * dy;
+  const crossHandle = node.verticalLabel ? horizontal : vertical;
+  let inlineSize = snapBlockDimension(startInline + inlineDelta, startInline, minInline, MAX_BLOCK_SIZE, snapRange);
+  let crossSize = startCross;
+  if (proportional && horizontal && vertical) {
+    const scale = 1 + (inlineDelta * startInline + crossDelta * startCross) / (startInline ** 2 + startCross ** 2);
+    const min = Math.max(minInline, Math.ceil(minCross * startInline / startCross));
+    const max = Math.min(MAX_BLOCK_SIZE, Math.floor(MAX_BLOCK_SIZE * startInline / startCross));
+    const crossAtInline = value => Math.round(value * startCross / startInline);
+    inlineSize = snapBlockDimension(startInline * scale, startInline, min, max, snapRange);
+    const fittingSize = fittingLabelInlineSize(node, inlineSize, max, crossAtInline);
+    inlineSize = snapBlockDimension(inlineSize, startInline, fittingSize, max, snapRange);
+    crossSize = crossAtInline(inlineSize);
+  } else if (crossHandle) {
+    const min = Math.max(minCross, labelCrossSize(wrapLabel(node, inlineSize)));
+    crossSize = snapBlockDimension(startCross + crossDelta, startCross, min, MAX_BLOCK_SIZE, snapRange);
+  } else if (inlineSize < startInline) {
+    const fittingSize = fittingLabelInlineSize(node, inlineSize, startInline, () => startCross);
+    inlineSize = snapBlockDimension(inlineSize, startInline, fittingSize, startInline, snapRange);
+  }
+  const width = node.verticalLabel ? crossSize : inlineSize;
+  const height = node.verticalLabel ? inlineSize : crossSize;
+  return {...box, width, height,
+    x:box.x + (horizontal < 0 ? box.width - width : 0),
+    y:box.y + (vertical < 0 ? box.height - height : 0)};
+}
+
+function sameBlockSize(a, b) {
+  return a.width === b.width && a.height === b.height;
+}
+
+function graphWithBlockSize(bounds, size) {
+  const next = {...graph, nodes:graph.nodes.map(node => node.id === bounds.id ? {...node, size} : node)};
+  return keepBlockPositions(next, bounds);
+}
+
+function applyBlockSize(bounds, {reset = false, keepFields = false} = {}) {
+  if (!canPlaceBlock(bounds)) {
+    notify("ほかのブロックと重なる大きさには変更できません。");
+    if (keepFields) syncBlockSizeFields();
+    return;
+  }
+  const size = reset ? undefined : {width:bounds.width, height:bounds.height};
+  autoFit = false;
+  commit(graphWithBlockSize(bounds, size), {keepFields});
+}
+
+function changeBlockSize(control, id) {
+  const box = blockBounds(id);
+  const value = control.valueAsNumber;
+  if (!Number.isFinite(value)) return syncBlockSizeFields();
+  const bounds = control.id === "node-width" ? resizedBlock(box, "e", value - box.width, 0) :
+    resizedBlock(box, "s", 0, value - box.height);
+  if (sameBlockSize(box, bounds)) return syncBlockSizeFields();
+  applyBlockSize(bounds, {keepFields:true});
+}
+
+function previewBlockSize(gesture, {altKey, shiftKey:proportional} = gesture.pointer) {
+  const {clientX, clientY} = gesture.pointer;
+  const {box:original, resize, client} = gesture;
+  const dx = (clientX - client.x) / zoom;
+  const dy = (clientY - client.y) / zoom;
+  const snapRange = BLOCK_RESIZE_SNAP_DISTANCE * placementSnapScale(gesture, altKey);
+  let next = resizedBlock(original, resize, dx, dy, {proportional, snapRange});
+  if (snapRange && !canPlaceBlock(next)) next = resizedBlock(original, resize, dx, dy, {proportional});
+  if (!canPlaceBlock(next)) {
+    ui.hint.textContent = "ほかのブロックと重なる大きさには変更できません。";
+    return;
+  }
+  ui.hint.textContent = "幅 " + next.width + " px × 高さ " + next.height + " px";
+  if (sameBlockSize(gesture.bounds, next)) return;
+  gesture.bounds = next;
+  const scene = sameBlockSize(next, gesture.box) ? drawing :
+    layout(graphWithBlockSize(next, {width:next.width, height:next.height}), drawing.origin);
+  const box = scene.boxes.get(next.id);
+  const {element} = gesture;
+  Object.assign(element.style, {left:box.x + "px", top:box.y + "px", width:box.width + "px", height:box.height + "px"});
+  element.querySelector("[data-box]").innerHTML = editorBlockLabel(nodes.get(next.id), box, scene.labels.get(next.id));
+  renderWires(scene);
+  renderFrames(scene);
+}
+
+function framePosition(event) {
+  const cursor = eventPoint(event);
+  return point(Math.round(cursor.x - drawing.origin.x), Math.round(cursor.y - drawing.origin.y));
+}
+
+function rawFrameDragBounds(gesture, event) {
+  const cursor = framePosition(event);
+  const {frame, corner, start} = gesture;
+  if (!frame) {
+    return {
+      x:Math.min(start.x, cursor.x), y:Math.min(start.y, cursor.y),
+      width:Math.abs(cursor.x - start.x), height:Math.abs(cursor.y - start.y)
+    };
+  }
+  const dx = cursor.x - start.x;
+  const dy = cursor.y - start.y;
+  const {x, y, width, height} = frame;
+  if (!corner) return {x:x + dx, y:y + dy, width, height};
+  const left = corner.includes("w") ? Math.min(x + dx, x + width - MIN_FRAME_SIZE) : x;
+  const top = corner.includes("n") ? Math.min(y + dy, y + height - MIN_FRAME_SIZE) : y;
+  const right = corner.includes("e") ? Math.max(x + width + dx, x + MIN_FRAME_SIZE) : x + width;
+  const bottom = corner.includes("s") ? Math.max(y + height + dy, y + MIN_FRAME_SIZE) : y + height;
+  return {x:left, y:top, width:right - left, height:bottom - top};
+}
+
+function frameCrossesBlock(frame, box) {
+  return rectsOverlap(frame, box, 0) && (box.x < frame.x || box.y < frame.y ||
+    box.x + box.width > frame.x + frame.width || box.y + box.height > frame.y + frame.height);
+}
+
+function frameDragBounds(gesture, altKey = gesture.pointer.altKey) {
+  const bounds = rawFrameDragBounds(gesture, gesture.pointer);
+  const {x, y, width, height} = bounds;
+  const scale = placementSnapScale(gesture, altKey);
+  if (!scale || width < MIN_FRAME_SIZE || height < MIN_FRAME_SIZE) return bounds;
+  const blocks = Array.from(drawing.boxes.values(), box =>
+    ({x:box.x - drawing.origin.x, y:box.y - drawing.origin.y, width:box.width, height:box.height})
+  );
+  const right = x + width;
+  const bottom = y + height;
+  const enclosed = blocks.filter(box => {
+    const centerX = box.x + box.width / 2;
+    const centerY = box.y + box.height / 2;
+    return centerX >= x && centerX <= right && centerY >= y && centerY <= bottom;
+  });
+  if (!enclosed.length) return bounds;
+
+  const {corner, frame} = gesture;
+  const nearby = (current, target, side) => {
+    if (corner && !corner.includes(side)) return null;
+    const distance = side === "n" || side === "s" ? FRAME_VERTICAL_SNAP_DISTANCE : PLACEMENT_SNAP_DISTANCE;
+    return nearbySnapOffset(target - current, distance * scale);
+  };
+  const west = nearby(x, Math.min(...enclosed.map(box => box.x)) - FRAME_BLOCK_MARGIN, "w");
+  const north = nearby(y, Math.min(...enclosed.map(box => box.y)) - FRAME_BLOCK_MARGIN, "n");
+  const east = nearby(right, Math.max(...enclosed.map(box => box.x + box.width)) + FRAME_BLOCK_MARGIN, "e");
+  const south = nearby(bottom, Math.max(...enclosed.map(box => box.y + box.height)) + FRAME_BLOCK_MARGIN, "s");
+
+  let adjusted = {
+    x:x + (west ?? 0), y:y + (north ?? 0),
+    width:width + (east ?? 0) - (west ?? 0), height:height + (south ?? 0) - (north ?? 0)
+  };
+  if (frame && !corner) {
+    adjusted = {x:x + (closestSnapOffset(west, east) ?? 0), y:y + (closestSnapOffset(north, south) ?? 0), width, height};
+  }
+  if (adjusted.width < MIN_FRAME_SIZE || adjusted.height < MIN_FRAME_SIZE ||
+      blocks.some(box => frameCrossesBlock(adjusted, box) && !frameCrossesBlock(bounds, box))) return bounds;
+  return adjusted;
+}
+
+function focusFrame(id) {
+  ui.frames.querySelector('.frame-hit[data-frame="' + id + '"]')?.focus({preventScroll:true});
+}
+
+function selectFrame(id) {
+  chosenWire = null;
+  wireEdit = null;
+  selected = null;
+  selectedFrame = id;
+  render();
+  focusFrame(id);
+}
+
+function removeFrame() {
+  if (!selectedFrame) return;
+  const frames = graph.frames.filter(frame => frame.id !== selectedFrame);
+  commit({...graph, frames}, {frame:null});
+  notify("点線枠を削除しました。");
+}
+
+function finishFrameDrag(gesture) {
+  const frame = gesture.frame;
+  if (!gesture.moving && frame) return selectFrame(frame.id);
+  const bounds = frameDragBounds(gesture);
+  if (bounds.width < MIN_FRAME_SIZE || bounds.height < MIN_FRAME_SIZE) return render();
+  const id = frame?.id ?? getNewId("f-");
+  const next = {...frame, id, ...bounds};
+  const frames = frame ? graph.frames.map(item => item.id === id ? next : item) : [...graph.frames, next];
+  chosenWire = null;
+  wireEdit = null;
+  if (!frame) setMode("select", false);
+  commit({...graph, frames}, {select:null, frame:id});
+  focusFrame(id);
+}
+
 function startDrag(event) {
   if (event.button !== 0 || drag) return;
   suppressDragClick = false;
-  const wireEnd = event.target.closest("[data-wire-end]")?.dataset.wireEnd;
-  if (wireEnd && chosenWire) {
-    drag = {id:event.pointerId, source:chosenWire.id, wireEnd,
-      client:point(event.clientX, event.clientY), capture:ui.viewport, moving:false};
+  const client = point(event.clientX, event.clientY);
+  const frameTarget = event.target.closest("[data-frame]");
+  if (mode === "frame" || mode === "select" && frameTarget) {
+    const frame = frameTarget && graph.frames.find(item => item.id === frameTarget.dataset.frame);
+    drag = {id:event.pointerId, frameDrag:true, frame, corner:frameTarget?.dataset.frameCorner,
+      start:framePosition(event), client, capture:ui.viewport, moving:false, pointer:event, speed:0};
     ui.viewport.setPointerCapture(event.pointerId);
-    ui.viewport.dataset.mode = "connect";
-    ui.viewport.dataset.rewiring = "true";
+    event.preventDefault();
+    return;
+  }
+  const grip = event.target.closest("[data-wire-end]");
+  const line = !wireEdit && mode === "select" && event.target.closest("[data-edge]");
+  if ((grip && chosenWire) || line) {
+    const source = line ? line.dataset.edge : chosenWire.id;
+    const lineStart = line ? eventPoint(event) : null;
+    const [endpoint, wireEnd] = line ? nearestWireEnd(source, lineStart) : [null, grip.dataset.wireEnd];
+    const shared = line && chosenWire?.id !== source && document.elementsFromPoint(event.clientX, event.clientY).some(element => {
+      const id = element.dataset?.edge;
+      if (!id || id === source) return false;
+      const [other, kind] = nearestWireEnd(id, lineStart);
+      return kind === wireEnd && distance(other, endpoint) === 0;
+    });
+    drag = {id:event.pointerId, source, wireEnd, lineStart, shared,
+      client, capture:ui.viewport, moving:false};
+    ui.viewport.setPointerCapture(event.pointerId);
     event.preventDefault();
     return;
   }
   if (wireEdit) return;
-  const handle = event.target.closest("[data-handle]");
+  const resize = mode === "select" && event.target.closest("[data-node-resize]")?.dataset.nodeResize;
+  if (resize) {
+    const element = event.target.closest("[data-node]");
+    const box = blockBounds(element.dataset.node);
+    drag = {id:event.pointerId, resize, element, box, bounds:box, capture:ui.viewport,
+      client, moving:false, pointer:event, speed:0};
+    ui.viewport.setPointerCapture(event.pointerId);
+    event.preventDefault();
+    return;
+  }
+  const handle = mode === "connect" ? event.target.closest("[data-handle]") : null;
   const body = mode === "select" && event.target.closest("[data-box]");
   const trigger = handle || body;
   if (!trigger) return;
@@ -1003,23 +1792,55 @@ function startDrag(event) {
   const port = handle?.dataset.handle;
   drag = {
     id:event.pointerId, source, port,
-    client:point(event.clientX, event.clientY),
+    client,
     start:point(box.x - drawing.origin.x, box.y - drawing.origin.y),
     capture:handle ? ui.viewport : body,
-    element:body ? body.closest("[data-node]") : null, moving:false
+    element:body ? body.closest("[data-node]") : null, moving:false,
+    ...(!port ? {pointer:event, speed:0} : {})
   };
   drag.capture.setPointerCapture(event.pointerId);
   if (handle) {
-    ui.viewport.dataset.mode = "connect";
+    ui.viewport.setAttribute("data-wiring", "");
     event.preventDefault();
   }
 }
 
-function dragTarget(event) {
+function nearestWireEnd(id, cursor) {
+  const [start, end] = wireEnds(id);
+  return distance(cursor, start[0]) <= distance(cursor, end[0]) ? start : end;
+}
+
+function nearbyBoxPort(cursor, boxes) {
+  let best = null;
+  let closest = 14 / zoom;
+  for (const box of boxes) {
+    const x = clamp(cursor.x, box.x, box.x + box.width);
+    const y = clamp(cursor.y, box.y, box.y + box.height);
+    const sides = {
+      top:point(x, box.y), right:point(box.x + box.width, y),
+      bottom:point(x, box.y + box.height), left:point(box.x, y)
+    };
+    for (const [port, border] of Object.entries(sides)) {
+      const separation = Math.hypot(border.x - cursor.x, border.y - cursor.y);
+      if (separation >= closest) continue;
+      closest = separation;
+      best = {id:box.id, port};
+    }
+  }
+  return best;
+}
+
+function dragTarget(event, {source, wireEnd} = {}) {
   const hover = document.elementFromPoint(event.clientX, event.clientY);
   const node = hover?.closest("[data-node]");
   const edge = hover?.closest("[data-edge]");
   let port = hover?.closest("[data-handle]")?.dataset.handle;
+  if (wireEnd && wireEnd !== "junction" && !port) {
+    const box = drawing.boxes.get(node?.dataset.node || (wireEnd !== "parent" && source));
+    const nearby = nearbyBoxPort(eventPoint(event), box ? [box] : drawing.boxes.values());
+    const target = nearby && (node || ui.boxes.querySelector('[data-node="' + nearby.id + '"]'));
+    return {node:target, edge, port:nearby?.port};
+  }
   if (node && !port) {
     const cursor = eventPoint(event);
     const box = drawing.boxes.get(node.dataset.node);
@@ -1033,9 +1854,16 @@ function dragTarget(event) {
   return {node, edge, port};
 }
 
-function dragPosition(event, gesture) {
-  return point(snap(gesture.start.x + (event.clientX - gesture.client.x) / zoom),
-    snap(gesture.start.y + (event.clientY - gesture.client.y) / zoom));
+function dragPosition(gesture, altKey = gesture.pointer.altKey) {
+  const {pointer, start, client, source} = gesture;
+  const raw = point(Math.round(start.x + (pointer.clientX - client.x) / zoom),
+    Math.round(start.y + (pointer.clientY - client.y) / zoom));
+  const range = PLACEMENT_SNAP_DISTANCE * placementSnapScale(gesture, altKey);
+  if (!range) return raw;
+  const box = {...blockBounds(source), ...raw};
+  const adjusted = point(raw.x + (raw.x === start.x ? 0 : blockSnapOffset(box, "x", range)),
+    raw.y + (raw.y === start.y ? 0 : blockSnapOffset(box, "y", range)));
+  return canMove(source, adjusted) ? adjusted : raw;
 }
 
 function previewPosition(position) {
@@ -1049,13 +1877,21 @@ function previewPosition(position) {
   drag.element.style.left = box.x + "px";
   drag.element.style.top = box.y + "px";
   renderWires(scene);
-  ui.hint.textContent = valid ? "マス目に合わせて移動中" : "ほかのブロックと重なる位置には置けません。";
+  ui.hint.textContent = valid ? "Option（Alt）で吸着を解除できます。" : "ほかのブロックと重なる位置には置けません。";
 }
 
 function wireEditHint(kind) {
   return kind === "junction" ? "移動先の線を選んでください。" :
-    kind === "parent" ? "上位ブロック側の、つなぎたい辺の丸を選んでください。" :
-    "同じ箱の、つなぎたい辺の丸を選んでください。";
+    kind === "parent" ? "上位にする箱の青い丸を選んでください。" :
+    "同じ箱の青い丸を選んでください。";
+}
+
+function selectWire(id, position) {
+  selected = null;
+  selectedFrame = null;
+  wireEdit = null;
+  chosenWire = {id, point:position};
+  render();
 }
 
 function editWireEnd(kind) {
@@ -1066,12 +1902,11 @@ function editWireEnd(kind) {
 }
 
 function planBlockConnection(source, sourcePort, target, targetPort) {
-  if (sourcePort === "bottom" && (!targetPort || targetPort === "top")) {
-    const from = drawing.boxes.get(source);
-    const to = drawing.boxes.get(target);
-    if (to.y >= from.y + from.height) {
-      return {source:target, parent:source, connection:defaultConnection};
-    }
+  const destination = nodes.get(target);
+  if (!destination.parent && !destination.branch &&
+      connectionProblem(source, target, null) && !connectionProblem(target, source, null)) {
+    return {source:target, parent:source, confirmDirection:true,
+      connection:{childPort:targetPort || "top", parentPort:sourcePort || "bottom"}};
   }
   return {source, parent:target, connection:{childPort:sourcePort || "top", parentPort:targetPort || "bottom"}};
 }
@@ -1101,13 +1936,25 @@ function plannedWire(gesture, target, cursor) {
 }
 
 function applyWirePlan(plan) {
-  return !!plan && connectBlock(plan.source, plan.parent, plan.branch, plan.connection, {replace:plan.replace});
+  if (!plan) return false;
+  const connect = () => connectBlock(plan.source, plan.parent, plan.branch, plan.connection, {replace:plan.replace});
+  if (!plan.confirmDirection) return connect();
+  const parent = nodes.get(plan.parent).label;
+  const child = nodes.get(plan.source).label;
+  setMode("select");
+  confirmAction("親子の向きを確認", "「" + parent + "」はすでに上位につながっています。その下位に「" + child + "」を接続しますか？",
+    connect, "下位ブロックとして接続");
+  return true;
 }
 
 function plannedWirePath(plan, obstacles) {
   const box = drawing.boxes.get(plan.source);
   if (plan.branch) {
-    return branchGeometry(drawing.edges.get(plan.branch.edge), box, plan.branch, obstacles).points;
+    const siblings = graph.nodes.flatMap(node => {
+      if (node.id === plan.source) return [{...node, branch:plan.branch}];
+      return node.branch?.edge === plan.branch.edge ? [node] : [];
+    });
+    return routedBranches(siblings, drawing.edges, drawing.boxes).find(line => line.id === plan.source).points;
   }
   const parent = drawing.boxes.get(plan.parent);
   const children = drawing.children.get(plan.parent).filter(child => child.id !== plan.source);
@@ -1151,15 +1998,20 @@ function looseWirePath(gesture, cursor, obstacles) {
 
 function previewWire(gesture, event) {
   const cursor = eventPoint(event);
-  const target = dragTarget(event);
+  const target = dragTarget(event, gesture);
   const plan = plannedWire(gesture, target, cursor);
   const problem = plan && connectionProblem(plan.source, plan.parent, plan.branch, plan.replace);
   const obstacles = Array.from(drawing.boxes.values());
   const path = problem ? [] : plan ? plannedWirePath(plan, obstacles) : looseWirePath(gesture, cursor, obstacles);
+  if (gesture.lineStart && !gesture.wireRenderPrepared) {
+    renderWires(drawing, gesture.source);
+    gesture.wireRenderPrepared = true;
+  }
   byId("preview-wire").setAttribute("d", pathD(path));
   for (const element of ui.boxes.querySelectorAll(".snap-target")) element.classList.remove("snap-target");
   if (plan && !problem && target.node) {
-    const side = plan.branch?.port || (target.node.dataset.node === plan.parent ? plan.connection.parentPort : plan.connection.childPort);
+    const {branch, connection, parent} = plan;
+    const side = branch?.port || (target.node.dataset.node === parent ? connection.parentPort : connection.childPort);
     target.node.querySelector?.('[data-handle="' + side + '"]')?.classList.add("snap-target");
   }
   if (gesture.wireEnd) {
@@ -1167,8 +2019,24 @@ function previewWire(gesture, event) {
   }
   const horizontalBranch = plan?.branch && path.length === 2 && path[0].y === path[1].y;
   ui.hint.textContent = problem || (horizontalBranch ? "水平にそろいました。" : plan ? (gesture.wireEnd ? "ここで接続位置を変更できます。" :
-    plan.branch ? "ここで離すと、線から分岐します。" : "ここで離すと、ブロックがつながります。") :
+    plan.branch ? "ここで離すと、線から分岐します。" : plan.confirmDirection ? "ここで離すと、親子の向きを確認できます。" :
+    "ここで離すと、「" + nodes.get(plan.parent).label + "」の下位につながります。") :
     gesture.wireEnd ? wireEditHint(gesture.wireEnd) : "つなぎ先のブロックか分岐元の線までドラッグ。");
+}
+
+function previewDraggedFrame(gesture, altKey = gesture.pointer.altKey) {
+  const {outline, caption} = frameArtwork({...gesture.frame, ...frameDragBounds(gesture, altKey)}, drawing);
+  const preview = byId("frame-preview");
+  preview.innerHTML = outline;
+  byId("frame-preview-caption").innerHTML = caption;
+  preview.removeAttribute("hidden");
+}
+
+function previewPlacementModifiers(event) {
+  if (!drag?.moving || !drag.pointer || event.key !== "Alt" && (event.key !== "Shift" || !drag.resize)) return;
+  if (drag.frameDrag) previewDraggedFrame(drag, event.altKey);
+  else if (drag.resize) previewBlockSize(drag, event);
+  else previewPosition(dragPosition(drag, event.altKey));
 }
 
 function moveDrag(event) {
@@ -1178,29 +2046,65 @@ function moveDrag(event) {
     return;
   }
   if (drag.id !== event.pointerId) return;
-  if (!drag.moving && Math.hypot(event.clientX - drag.client.x, event.clientY - drag.client.y) < 5) return;
+  if (drag.pointer) trackPlacementPointer(drag, event);
+  if (!drag.resize && !drag.moving && Math.hypot(event.clientX - drag.client.x, event.clientY - drag.client.y) < 5) {
+    const port = drag.port && document.elementFromPoint(event.clientX, event.clientY)?.closest("[data-handle]");
+    if (!port || port.closest("[data-node]").dataset.node === drag.source) return;
+  }
+  if (drag.frameDrag) {
+    if (!drag.moving && drag.frame) {
+      ui.frames.querySelector('.frame-hit[data-frame="' + drag.frame.id + '"]')?.closest(".chart-frame")?.classList.add("frame-moving");
+      ui["frame-grips"].querySelector('[data-frame-caption="' + drag.frame.id + '"]')?.classList.add("frame-moving");
+      byId("frame-handles").setAttribute("hidden", "");
+    }
+    drag.moving = true;
+    return previewDraggedFrame(drag);
+  }
   drag.moving = true;
+  if (drag.resize) {
+    ui.viewport.dataset.resizing = drag.resize;
+    previewBlockSize(drag);
+    return;
+  }
+  if (drag.shared) {
+    ui.hint.textContent = "線が重なっています。付け替えたい下位ブロックの近くで線を選んでください。";
+    return;
+  }
+  if (drag.wireEnd && !ui.viewport.dataset.rewiring) {
+    ui.viewport.dataset.rewiring = "true";
+    updateCanvasTool(drag);
+  }
   if (drag.wireEnd || drag.port) return previewWire(drag, event);
   ui.viewport.dataset.moving = "true";
   chosenWire = null;
   ui["cut-wire"].hidden = true;
   ui["wire-grips"].innerHTML = "";
   drag.element.classList.add("moving");
-  previewPosition(dragPosition(event, drag));
+  previewPosition(dragPosition(drag));
 }
 
 function stopDrag(event, canceled = false) {
   if (!drag || drag.id !== event.pointerId) return;
   const gesture = drag;
-  const {source, port, moving, capture, wireEnd} = gesture;
-  const target = !canceled && (port || wireEnd) ? dragTarget(event) : {};
+  const {source, port, moving, capture, wireEnd, lineStart, shared} = gesture;
+  if (!canceled && gesture.pointer) trackPlacementPointer(gesture, event);
+  if (!canceled && gesture.resize && moving) previewBlockSize(gesture);
+  const target = !canceled && moving && !shared && (port || wireEnd) ? dragTarget(event, gesture) : {};
   drag = null;
-  suppressDragClick = !canceled && (moving || !!port || !!wireEnd);
+  suppressDragClick = !canceled && (moving || !!port || !!wireEnd || gesture.frameDrag || !!gesture.resize);
   delete ui.viewport.dataset.moving;
+  delete ui.viewport.dataset.resizing;
   delete ui.viewport.dataset.rewiring;
   if (capture.hasPointerCapture(event.pointerId)) capture.releasePointerCapture(event.pointerId);
   if (canceled) return render();
+  if (gesture.frameDrag) return finishFrameDrag(gesture);
+  if (gesture.resize) {
+    if (!sameBlockSize(gesture.box, gesture.bounds)) return applyBlockSize(gesture.bounds);
+    setHint();
+    return;
+  }
   if (wireEnd) {
+    if (!moving && lineStart) return selectWire(source, lineStart);
     if (!moving) return editWireEnd(wireEnd);
     if (moveWireEnd(source, wireEnd, target, eventPoint(event))) return;
     return render();
@@ -1211,11 +2115,11 @@ function stopDrag(event, canceled = false) {
     gesture.element.style.left = box.x + "px";
     gesture.element.style.top = box.y + "px";
     gesture.element.classList.remove("moving");
-    return pinBlock(source, dragPosition(event, gesture));
+    return pinBlock(source, dragPosition(gesture));
   }
-  ui.viewport.dataset.mode = mode;
+  updateCanvasTool();
   if (!moving) {
-    return clickPort(source, port);
+    return pickBox(source, port);
   }
   if (applyWirePlan(plannedWire(gesture, target, eventPoint(event)))) return;
   render();
@@ -1245,6 +2149,9 @@ ui.viewport.addEventListener("click", event => {
     suppressDragClick = false;
     return;
   }
+  if (mode === "frame") return;
+  const frame = event.target.closest(".frame-hit");
+  if (frame) return selectFrame(frame.dataset.frame);
   const edge = event.target.closest("[data-edge]");
   const node = event.target.closest("[data-node]");
   const grip = event.target.closest("[data-wire-end]");
@@ -1253,8 +2160,8 @@ ui.viewport.addEventListener("click", event => {
     return;
   }
   if (wireEdit) {
-    const target = event.detail === 0 ? {node, edge, port:event.target.closest("[data-handle]")?.dataset.handle} : dragTarget(event);
-    if (node || edge) {
+    const target = event.detail === 0 ? {node, edge, port:event.target.closest("[data-handle]")?.dataset.handle} : dragTarget(event, wireEdit);
+    if (node || edge || target.node) {
       const plan = plannedWire(wireEdit, target, eventPoint(event));
       if (plan) applyWirePlan(plan);
       else notify(wireEditHint(wireEdit.wireEnd));
@@ -1266,24 +2173,25 @@ ui.viewport.addEventListener("click", event => {
     return;
   }
   if (edge && mode === "select") {
-    selected = null;
-    wireEdit = null;
-    chosenWire = {id:edge.dataset.edge, point:eventPoint(event)};
-    render();
+    selectWire(edge.dataset.edge, eventPoint(event));
     return;
   }
   if (node && event.target.closest("[data-box]")) {
     if (mode === "branch" && event.detail === 0 && drawing.edges.has(node.dataset.node)) {
       const anchor = drawing.edges.get(node.dataset.node);
       applyBranch(anchor.id, branchPoint(anchor, "stem", 0.85));
-    } else pickBox(node.dataset.node);
+    } else {
+      const editName = mode === "select" && event.detail > 0 && event.pointerType !== "touch" && event.pointerType !== "pen";
+      pickBox(node.dataset.node);
+      if (editName) focusName({allowNarrow:true});
+    }
     return;
   }
-  if (node && event.target.closest("[data-handle]") && event.detail === 0) {
-    clickPort(node.dataset.node, event.target.closest("[data-handle]").dataset.handle);
-    return;
+  const port = mode === "connect" && event.target.closest("[data-handle]");
+  if (node && port && event.detail === 0) {
+    return pickBox(node.dataset.node, port.dataset.handle);
   }
-  if (event.target === ui.viewport || !event.target.closest("button, input") && (selected || pending || chosenWire)) {
+  if (event.target === ui.viewport || !event.target.closest("button, input") && (selected || pending || chosenWire || selectedFrame)) {
     pending = null;
     pendingPort = null;
     selectBlock(null);
@@ -1293,10 +2201,12 @@ ui.viewport.addEventListener("click", event => {
 function renameOnCanvas(label) {
   const container = label.closest("[data-node]");
   const id = container.dataset.node;
+  const node = nodes.get(id);
   const input = document.createElement("input");
-  input.className = "inline-name";
+  input.className = node.verticalLabel ? "inline-name vertical" : "inline-name";
   input.maxLength = 100;
-  input.value = nodes.get(id).label;
+  input.value = node.label;
+  input.style.fontWeight = labelWeight(node);
   input.setAttribute("aria-label", "ブロックの名前");
   let finished = false;
   function finish(saveName) {
@@ -1342,6 +2252,7 @@ function openNodeMenu(box, x, y) {
 }
 
 ui.viewport.addEventListener("contextmenu", event => {
+  if (mode === "frame") return;
   const box = event.target.closest("[data-node]");
   if (!box || event.target.matches("input")) return;
   event.preventDefault();
@@ -1378,12 +2289,11 @@ ui.viewport.addEventListener("dblclick", event => {
   if (label && mode === "select") renameOnCanvas(label);
 });
 
-function chartSVG() {
-  const lines = [...drawing.edges.values(), ...drawing.branches].map(line =>
-    '<path d="' + pathD(line.points) + '"/>'
-  ).join("");
-  const dots = drawing.branches.map(({start}) =>
-    '<circle cx="' + start.x + '" cy="' + start.y + '" r="2.8" fill="#444"/>'
+function chartSVG({exported = false} = {}) {
+  const frames = graph.frames.map(frame => frameArtwork(frame, drawing));
+  const lines = wireStrokes([...drawing.edges.values(), ...drawing.branches]).map(d => '<path d="' + d + '"/>').join("");
+  const dots = branchJunctions(drawing.branches).map(({x, y}) =>
+    '<circle cx="' + x + '" cy="' + y + '" r="2.8" fill="#444"/>'
   ).join("");
   const boxes = graph.nodes.map(node => {
     const box = drawing.boxes.get(node.id);
@@ -1392,30 +2302,42 @@ function chartSVG() {
     const label = drawing.labels.get(node.id);
     const centerX = x + width / 2;
     const centerY = y + height / 2;
-    const text = label.map((line, i) =>
-      '<tspan x="' + centerX + '" y="' + (centerY + (i - (label.length - 1) / 2) * 18) + '">' + escapeHTML(line) + '</tspan>'
-    ).join("");
-    return '<a class="role-link" data-role-id="' + node.id + '" href="#detail-' + node.id + '" aria-label="' + escapeHTML(node.label + 'の詳細') +
-      '"><rect x="' + x + '" y="' + y + '" width="' + width + '" height="' + height +
-      '" rx="7" fill="white" stroke="#777"/><text text-anchor="middle" dominant-baseline="central">' + text + '</text></a>';
+    const fill = node.backgroundColor || DEFAULT_BLOCK_COLOR;
+    const textColor = node.backgroundColor ? blockTextColor(node.backgroundColor) : "#222";
+    // Offset each alphabetic baseline to match the editor's centered line box.
+    const text = node.verticalLabel ? verticalLabelSVG(node, label, centerX, centerY, textColor) :
+      '<text fill="' + textColor + '" text-anchor="middle" font-weight="' + labelWeight(node) + '">' +
+      label.map((line, i) =>
+        '<tspan x="' + centerX + '" y="' + (centerY + (i - (label.length - 1) / 2) * LABEL_LINE_HEIGHT) + '" dy=".4em">' + escapeHTML(line) + '</tspan>'
+      ).join("") + '</text>';
+    const detailId = 'detail-' + node.id;
+    const linkId = exported ? ' id="role-' + detailId + '"' : '';
+    const rect = ' x="' + x + '" y="' + y + '" width="' + width + '" height="' + height + '" rx="7"';
+    const selectionLine = exported && node.backgroundColor
+      ? '<rect class="role-selection-line"' + rect + ' fill="none" stroke="#fff" pointer-events="none" aria-hidden="true"/>' : '';
+    return '<a class="role-link"' + linkId + ' data-role-id="' + node.id + '" href="#' + detailId + '" aria-label="' + escapeHTML(node.label + 'の詳細') +
+      '"><rect class="role-box"' + rect + ' fill="' + fill + '" stroke="#777"/>' + selectionLine + text + '</a>';
   }).join("");
   return '<svg xmlns="http://www.w3.org/2000/svg" role="group" aria-label="' + escapeHTML(graph.title) + '" width="' + drawing.width + '" height="' + drawing.height +
     '" viewBox="0 0 ' + drawing.width + ' ' + drawing.height + '"><title>' + escapeHTML(graph.title) +
-    '</title><g fill="none" stroke="#444" stroke-width="1.45" stroke-linejoin="round" stroke-linecap="round">' + lines +
-    '</g>' + dots + '<g fill="#222" font-size="14" font-weight="600">' + boxes + '</g></svg>';
+    '</title>' + frames.map(frame => frame.outline).join("") +
+    '<g fill="none" stroke="#444" stroke-width="1.45" stroke-linejoin="round" stroke-linecap="round">' + lines +
+    '</g>' + dots + '<g fill="#222" font-size="14">' + boxes + '</g>' + frames.map(frame => frame.caption).join("") + '</svg>';
 }
 
 function showPreview(show) {
+  if (drag?.resize) stopDrag({pointerId:drag.id}, true);
   ui.header.hidden = show;
   ui.editor.hidden = show;
   ui.viewer.hidden = !show;
   if (show) {
+    const hasContent = graph.nodes.length || graph.frames.length;
     ui["view-title"].textContent = graph.title;
     ui["view-help"].hidden = !graph.nodes.length;
     ui["view-chart"].style.setProperty("--chart-width", drawing.width + "px");
     ui["view-chart"].style.setProperty("--min-chart-width", Math.round(drawing.width * 0.67) + "px");
-    ui["view-chart"].innerHTML = graph.nodes.length ? chartSVG() : "<p>ブロックがありません。</p>";
-    ui.viewer.querySelector('[data-action="download"]').disabled = !graph.nodes.length;
+    ui["view-chart"].innerHTML = hasContent ? chartSVG() : "<p>ブロックがありません。</p>";
+    ui.viewer.querySelector('[data-action="download"]').disabled = !hasContent;
     ui.viewer.querySelector('[data-action="close-preview"]').focus();
   } else {
     if (autoFit) fit();
@@ -1437,23 +2359,79 @@ function download(text, extension, type) {
 
 function exportView() {
   const title = escapeHTML(graph.title);
-  const details = graph.nodes.map(node => '<section class="role-detail" id="detail-' + node.id + '">' +
-    '<a class="close" href="#chart">閉じる</a><h2>' + escapeHTML(node.label) + '</h2><p>' +
-    escapeHTML(node.detail.trim() || "詳細は未入力です。") + '</p></section>').join("");
-  const html = '<!doctype html><html lang="ja"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">' +
-    '<title>' + title + '</title><style>' +
-    ':root{font-family:-apple-system,BlinkMacSystemFont,"Hiragino Sans","Noto Sans JP",Meiryo,sans-serif;color:#222;background:#f6f6f6}' +
-    'body{margin:0;padding:18px}main{max-width:1200px;margin:auto;padding:24px;background:white;border:1px solid #ddd;border-radius:10px}' +
-    'h1{text-align:center;font-size:clamp(21px,3vw,29px);margin:5px 0 18px;overflow-wrap:anywhere}.chart{overflow:auto}' +
-    '.view-help{text-align:center;font-size:13px;color:#626262}' +
-    'svg{display:block;margin:auto;max-width:100%;min-width:' + Math.round(drawing.width * 0.67) +
-    'px;height:auto}.role-link:hover rect,.role-link:focus rect{fill:#eaeaea;stroke:#222;stroke-width:1.6}' +
-    '.role-detail{display:none;max-width:700px;margin:16px auto;padding:16px;border:1px solid #ddd;border-radius:8px;overflow-wrap:anywhere}' +
-    '.role-detail:target{display:block}.role-detail h2{margin:0 0 8px;font-size:18px}.role-detail p{white-space:pre-wrap;margin:0;line-height:1.65}.close{float:right;color:#444;font-size:14px}' +
-    '@media print{body,main{background:white;padding:0}main{border:0}.chart{overflow:visible}svg{min-width:0}.close,.view-help{display:none}}' +
-    '</style><main><h1>' + title + '</h1><p class="view-help">ブロックをクリックすると詳細が開きます。</p><div class="chart" id="chart">' +
-    chartSVG() + '</div>' + details + '</main></html>';
+  const details = graph.nodes.map(node => `<section class="role-detail" id="detail-${node.id}">
+  <header class="role-detail-header">
+    <h2>${escapeHTML(node.label)}</h2>
+    <a class="close" href="#chart" aria-label="閉じる">×</a>
+  </header>
+  <p>${escapeHTML(node.detail.trim() || "詳細は未入力です。")}</p>
+</section>`).join("\n");
+  const html = `<!doctype html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>${title}</title>
+<style>
+:root{font-family:-apple-system,BlinkMacSystemFont,"Hiragino Sans","Noto Sans JP",Meiryo,sans-serif;color:#222;background:#f6f6f6}
+body{margin:0;padding:18px}
+main{max-width:1200px;margin:auto;padding:24px;background:white;border:1px solid #ddd;border-radius:10px}
+h1{text-align:center;font-size:clamp(21px,3vw,29px);margin:5px 0 18px;overflow-wrap:anywhere}
+.chart{overflow:auto}
+.view-help{text-align:center;font-size:13px;color:#626262}
+.chart svg{display:block;margin:auto;max-width:100%;min-width:${Math.round(drawing.width * 0.67)}px;height:auto}
+.role-selection-line{display:none;stroke-width:1.2}
+@media screen{
+  .role-link:is(:hover,:focus-visible) .role-box{stroke:#222;stroke-width:1.6}
+  .role-link:hover .role-box[fill="${DEFAULT_BLOCK_COLOR}"]{fill:#eaeaea}
+  .role-link[aria-current="true"] .role-box{stroke:#222;stroke-width:3.5}
+  .role-link[aria-current="true"] .role-box[fill="${DEFAULT_BLOCK_COLOR}"]{fill:#e0e0e0}
+  .role-link[aria-current="true"] .role-selection-line{display:inline}
+}
+.role-detail{display:none;max-width:700px;margin:16px auto;padding:16px;border:1px solid #ddd;border-radius:8px;overflow-wrap:anywhere}
+.role-detail:target{display:block}
+.role-detail-header{display:flex;align-items:flex-start;justify-content:space-between;gap:12px;margin-bottom:8px}
+.role-detail h2{min-width:0;margin:5px 0 0;font-size:18px}
+.role-detail p{white-space:pre-wrap;margin:0;line-height:1.65}
+.close{display:grid;flex:none;place-items:center;box-sizing:border-box;width:36px;height:36px;border:1px solid #d5d5d5;border-radius:7px;background:#f8f8f8;color:#333;font-size:22px;line-height:1;text-decoration:none}
+.close:hover{border-color:#aaa;background:#eee}
+.close:focus-visible{outline:2px solid #444;outline-offset:2px}
+@media print{body,main{background:white;padding:0}main{border:0}.chart{overflow:visible}.chart svg{min-width:0}.close,.view-help{display:none}}
+</style>
+</head>
+<body>
+<main>
+  <h1>${title}</h1>
+  <p class="view-help">ブロックをクリックすると詳細が開きます。</p>
+  <div class="chart" id="chart">${chartSVG({exported:true})}</div>
+  ${details}
+</main>
+<script>
+let selectedRole = null;
+function syncRoleSelection() {
+  const detail = document.querySelector(".role-detail:target");
+  const role = detail && document.getElementById("role-" + detail.id);
+  if (role === selectedRole) return;
+  selectedRole?.removeAttribute("aria-current");
+  role?.setAttribute("aria-current", "true");
+  selectedRole = role;
+}
+window.addEventListener("load", syncRoleSelection);
+window.addEventListener("hashchange", syncRoleSelection);
+</script>
+</body>
+</html>`;
   download(html, "html", "text/html");
+}
+
+function confirmAction(title, message, action, buttonLabel = "続ける") {
+  const dialog = ui.confirm;
+  ui["confirm-title"].textContent = title;
+  ui["confirm-body"].textContent = message;
+  dialog.querySelector('[value="ok"]').textContent = buttonLabel;
+  dialog.returnValue = "";
+  dialog.addEventListener("close", () => { if (dialog.returnValue === "ok") action(); }, {once:true});
+  dialog.showModal();
 }
 
 function requestReplace(next, title) {
@@ -1462,29 +2440,50 @@ function requestReplace(next, title) {
     setMode("select", false);
     commit(next, {select:next.nodes.find(node => node.id === "board")?.id || next.nodes[0]?.id || null});
   };
-  if (!graph.nodes.length) return replace();
-  const dialog = ui.confirm;
-  ui["confirm-title"].textContent = title;
-  ui["confirm-body"].textContent = "いまの組織図を置き換えます。「元に戻す」で直前の組織図に戻せます。";
-  dialog.returnValue = "";
-  dialog.addEventListener("close", () => { if (dialog.returnValue === "ok") replace(); }, {once:true});
-  dialog.showModal();
+  if (!graph.nodes.length && !graph.frames.length) return replace();
+  confirmAction(title, "いまの組織図を置き換えます。「元に戻す」で直前の組織図に戻せます。", replace);
 }
 
 const actions = {
   add:() => addBlock(),
   child:() => { if (selected) addBlock(selected); },
   delete:() => { if (selected) removeBlock(selected); },
+  "delete-frame":removeFrame,
   disconnect:() => { if (selected) connectBlock(selected, null); },
   "cut-wire":cutWire,
   "auto-position":() => { if (selected) updateNode(selected, {position:null}); },
+  "toggle-bold":() => {
+    const node = nodes.get(selected);
+    if (!node) return;
+    updateNode(node.id, {bold:!node.bold});
+    ui.properties.querySelector('[data-action="toggle-bold"]')?.focus({preventScroll:true});
+  },
+  "toggle-vertical":() => {
+    const node = nodes.get(selected);
+    if (!node) return;
+    updateNode(node.id, {verticalLabel:node.verticalLabel ? undefined : true});
+    ui.properties.querySelector('[data-action="toggle-vertical"]')?.focus({preventScroll:true});
+  },
+  "reset-node-color":() => {
+    const node = nodes.get(selected);
+    if (!node?.backgroundColor) return;
+    updateNode(node.id, {backgroundColor:undefined});
+    byId("node-color")?.focus({preventScroll:true});
+  },
+  "reset-node-size":() => {
+    const node = nodes.get(selected);
+    if (!node?.size) return;
+    const {width, height} = blockLabelLayout(node);
+    applyBlockSize({...blockBounds(node.id), width, height}, {reset:true, keepFields:true});
+    byId("node-width").focus({preventScroll:true});
+  },
   undo:() => undoRedo(true),
   redo:() => undoRedo(false),
   "zoom-out":() => zoomBy(-0.15),
   "zoom-in":() => zoomBy(0.15),
   fit,
   help:() => ui.help.showModal(),
-  new:() => requestReplace({title:"無題の組織図", nodes:[]}, "新しい組織図を作成"),
+  new:() => requestReplace({title:"無題の組織図", nodes:[], frames:[]}, "新しい組織図を作成"),
   sample:() => requestReplace(sample(), "サンプルを開く"),
   "save-json":() => download(JSON.stringify(graph, null, 2), "json", "application/json"),
   "open-json":() => ui.import.click(),
@@ -1548,8 +2547,21 @@ document.addEventListener("input", event => {
   const node = nodes.get(selected);
   if (control.id === "project-title") {
     commit({...graph, title:control.value.trim() || "組織図"}, {keepFields:true, merge:control});
+  } else if (control.id === "frame-label" && selectedFrame) {
+    const label = cleanFrameLabel(control.value);
+    const frames = graph.frames.map(frame => {
+      if (frame.id !== selectedFrame) return frame;
+      const next = {...frame, label};
+      if (!label) delete next.label;
+      return next;
+    });
+    commit({...graph, frames}, {keepFields:true, merge:control});
   } else if (control.id === "node-label" && node) {
     updateNode(node.id, {label:control.value.trim() || "ブロック"}, {keepFields:true, merge:control});
+  } else if (control.id === "node-color" && node) {
+    const backgroundColor = cleanBlockColor(control.value);
+    updateNode(node.id, {backgroundColor}, {keepFields:true, merge:control});
+    ui.properties.querySelector('[data-action="reset-node-color"]').disabled = !backgroundColor;
   } else if (control.id === "node-detail" && node) {
     updateNode(node.id, {detail:control.value}, {keepFields:true, merge:control});
   } else if (control.id === "branch-ratio" && node?.branch) {
@@ -1561,9 +2573,25 @@ document.addEventListener("change", event => {
   const {id, value} = event.target;
   const node = nodes.get(selected);
   if (id === "project-title") event.target.value = graph.title;
-  else if (id === "node-label" && node) event.target.value = node.label;
+  else if (id === "frame-label") event.target.value = cleanFrameLabel(value);
+  else if (id === "frame-label-size" && selectedFrame) {
+    const control = event.target;
+    const labelSize = cleanFrameLabelSize(control.valueAsNumber);
+    const frames = graph.frames.map(frame => {
+      if (frame.id !== selectedFrame) return frame;
+      const next = {...frame, labelSize};
+      if (labelSize === DEFAULT_FRAME_LABEL_SIZE) delete next.labelSize;
+      return next;
+    });
+    control.value = labelSize;
+    commit({...graph, frames}, {keepFields:true});
+  } else if (id === "node-label" && node) event.target.value = node.label;
+  else if (node && (id === "node-width" || id === "node-height")) changeBlockSize(event.target, node.id);
   else if (id === "parent-select" && node) connectBlock(node.id, value || null, null, null, {replace:true});
-  else if (node?.branch && ["branch-edge", "branch-side", "branch-segment"].includes(id)) {
+  else if (id === "branch-edge" && node?.branch) {
+    connectBlock(node.id, null, {...node.branch, edge:value}, null, {replace:true});
+    byId(id)?.focus();
+  } else if (node?.branch && ["branch-side", "branch-segment"].includes(id)) {
     const key = id.slice(7);
     updateNode(node.id, {branch:{...node.branch, [key]:value}});
     byId(id)?.focus();
@@ -1580,8 +2608,15 @@ document.addEventListener("keydown", event => {
     else selectBlock(null);
     return;
   }
+  previewPlacementModifiers(event);
   if (event.target.matches("input, select, textarea, [contenteditable]")) return;
   if (!ui.viewer.hidden) return;
+  const frameTarget = event.target.closest(".frame-hit");
+  if (frameTarget && (event.key === "Enter" || event.key === " ")) {
+    event.preventDefault();
+    selectFrame(frameTarget.dataset.frame);
+    return;
+  }
   const box = event.target.closest("[data-box]")?.closest("[data-node]");
   if (box && mode === "select" && !event.metaKey && !event.ctrlKey && !event.altKey) {
     const id = box.dataset.node;
@@ -1612,11 +2647,14 @@ document.addEventListener("keydown", event => {
     event.preventDefault();
     undoRedo(false);
   } else if (!event.metaKey && !event.ctrlKey && !event.altKey) {
-    const keys = {v:"select", c:"connect", b:"branch"};
+    const keys = {v:"select", c:"connect", b:"branch", f:"frame"};
     const tool = keys[event.key.toLowerCase()];
     if (tool) setMode(tool);
     if (event.key === "Backspace" || event.key === "Delete") {
-      if (chosenWire) {
+      if (selectedFrame) {
+        event.preventDefault();
+        removeFrame();
+      } else if (chosenWire) {
         event.preventDefault();
         cutWire();
       } else if (selected) {
@@ -1626,6 +2664,8 @@ document.addEventListener("keydown", event => {
     }
   }
 });
+
+document.addEventListener("keyup", previewPlacementModifiers);
 
 render();
 save();

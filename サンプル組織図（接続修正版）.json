@@ -1,0 +1,131 @@
+{
+  "title": "サンプル組織図",
+  "nodes": [
+    {
+      "id": "shareholders",
+      "label": "株主総会",
+      "detail": "株主が集まり、取締役の選任などを決議します。",
+      "parent": null,
+      "position": null,
+      "connection": null,
+      "branch": null
+    },
+    {
+      "id": "president",
+      "label": "社長",
+      "detail": "会社の経営方針を示し、各部門の業務を統括します。",
+      "parent": "shareholders",
+      "position": null,
+      "connection": null,
+      "branch": null
+    },
+    {
+      "id": "board",
+      "label": "取締役会",
+      "detail": "経営上の重要事項を決定し、業務執行を監督します。",
+      "parent": null,
+      "position": {
+        "x": 456,
+        "y": 120
+      },
+      "connection": null,
+      "branch": {
+        "edge": "president",
+        "side": "right",
+        "port": "top",
+        "segment": "stem",
+        "at": 0.96
+      }
+    },
+    {
+      "id": "sales",
+      "label": "営業部",
+      "detail": "国内外の顧客への提案と販売を担当します。",
+      "parent": "president",
+      "position": null,
+      "connection": null,
+      "branch": null
+    },
+    {
+      "id": "development",
+      "label": "開発部",
+      "detail": "製品の開発と技術企画を担当します。",
+      "parent": "president",
+      "position": null,
+      "connection": null,
+      "branch": null
+    },
+    {
+      "id": "domestic",
+      "label": "国内営業課",
+      "detail": "",
+      "parent": "sales",
+      "position": null,
+      "connection": null,
+      "branch": null
+    },
+    {
+      "id": "overseas",
+      "label": "海外営業課",
+      "detail": "",
+      "parent": "sales",
+      "position": null,
+      "connection": null,
+      "branch": null
+    },
+    {
+      "id": "products",
+      "label": "製品開発課",
+      "detail": "",
+      "parent": "development",
+      "position": null,
+      "connection": null,
+      "branch": null
+    },
+    {
+      "id": "technology",
+      "label": "技術企画課",
+      "detail": "",
+      "parent": null,
+      "position": {
+        "x": 624,
+        "y": 120
+      },
+      "connection": null,
+      "branch": null
+    },
+    {
+      "id": "b-7fbc735e-58eb-4bf3-894b-28b84781f10d",
+      "label": "テスト",
+      "detail": "",
+      "parent": null,
+      "position": {
+        "x": 576,
+        "y": 312
+      },
+      "connection": null,
+      "branch": {
+        "edge": "products",
+        "side": "right",
+        "port": "left",
+        "segment": "tail",
+        "at": 0.36
+      }
+    },
+    {
+      "id": "b-d66d9eac-f2ee-40e7-a8b0-58224d61d7aa",
+      "label": "新しいブロック",
+      "detail": "",
+      "parent": "products",
+      "position": {
+        "x": 384,
+        "y": 456
+      },
+      "connection": {
+        "childPort": "top",
+        "parentPort": "bottom"
+      },
+      "branch": null
+    }
+  ]
+}

@@ -15,6 +15,7 @@
   <symbol id="i-minus" viewBox="0 0 24 24"><path d="M5 12h14"/></symbol>
   <symbol id="i-cursor" viewBox="0 0 24 24"><path d="m4 3 15 8-7 2-3 7L4 3Z"/></symbol>
   <symbol id="i-connect" viewBox="0 0 24 24"><circle cx="6" cy="5" r="2.5"/><circle cx="18" cy="19" r="2.5"/><path d="M6 7.5V12h12v4.5"/></symbol>
+  <symbol id="i-related" viewBox="0 0 24 24"><circle cx="4" cy="12" r="2"/><circle cx="20" cy="12" r="2"/><path d="M9 12h.1m2.9 0h.1m2.9 0h.1"/></symbol>
   <symbol id="i-branch" viewBox="0 0 24 24"><path d="M6 3v18m0-9h7l3-5h3m-6 5 3 5h3"/></symbol>
   <symbol id="i-frame" viewBox="0 0 24 24"><rect x="4" y="5" width="16" height="14" stroke-dasharray=".5 3.25"/></symbol>
   <symbol id="i-eye" viewBox="0 0 24 24"><path d="M2.5 12s3.7-6 9.5-6 9.5 6 9.5 6-3.7 6-9.5 6-9.5-6-9.5-6Z"/><circle cx="12" cy="12" r="2.5"/></symbol>
@@ -50,13 +51,17 @@
   <aside class="sidebar" aria-label="構成">
     <div class="panel-head"><h2>構成</h2><span class="panel-count" id="count"></span></div>
     <div class="tree" id="tree"></div>
-    <div class="sidebar-foot"><button type="button" class="button" data-action="add"><svg class="ico" aria-hidden="true"><use href="#i-plus"/></svg>ブロックを追加</button></div>
+    <div class="sidebar-foot">
+      <p id="tree-drag-status" role="status"></p>
+      <button type="button" class="button" data-action="add"><svg class="ico" aria-hidden="true"><use href="#i-plus"/></svg>ブロックを追加</button>
+    </div>
   </aside>
   <section class="main" aria-label="編集キャンバス">
     <div class="toolbar" role="toolbar" aria-label="編集ツール">
       <div class="tool-group">
         <button class="tool" type="button" data-mode="select" title="選択（V）"><svg class="ico" aria-hidden="true"><use href="#i-cursor"/></svg>選択</button>
         <button class="tool" type="button" data-mode="connect" title="新しい線をつなぐ（C）"><svg class="ico" aria-hidden="true"><use href="#i-connect"/></svg>接続</button>
+        <button class="tool" type="button" data-mode="related" title="点線で関連を示す（D）"><svg class="ico" aria-hidden="true"><use href="#i-related"/></svg>点線接続</button>
         <button class="tool" type="button" data-mode="branch" title="分岐（B）"><svg class="ico" aria-hidden="true"><use href="#i-branch"/></svg>分岐</button>
         <button class="tool" type="button" data-mode="frame" title="点線枠（F）"><svg class="ico" aria-hidden="true"><use href="#i-frame"/></svg>点線枠</button>
       </div>
@@ -71,7 +76,7 @@
       <div class="world" id="world">
         <div class="diagram" id="diagram">
           <svg class="frame-layer" id="frames" xmlns="http://www.w3.org/2000/svg"></svg>
-          <svg class="wire-layer" id="wires" xmlns="http://www.w3.org/2000/svg" aria-hidden="true"></svg>
+          <svg class="wire-layer" id="wires" xmlns="http://www.w3.org/2000/svg"></svg>
           <div class="boxes" id="boxes"></div>
           <svg class="frame-layer" id="frame-grips" xmlns="http://www.w3.org/2000/svg"></svg>
           <div class="wire-grips" id="wire-grips"></div>
@@ -122,10 +127,14 @@
     <li>「点線枠」で、囲みたい範囲の一隅から反対側の隅までドラッグします。「選択」で枠線をドラッグすると移動し、選んだ枠の四隅をドラッグすると大きさを変更できます。枠線がブロックに近いと余白を揃えます。</li>
     <li>箱や点線枠は、速くドラッグすると吸着しにくくなります。細かく位置や大きさを調整するには、Option（Alt）キーを押しながらドラッグします。</li>
     <li>枠を選んで「名前（任意）」に入力すると、枠の左上に名前が付きます。「文字サイズ（px）」で名前の大きさを変更できます。境界線に収まらない場合や名前がブロックに重なる場合は、枠のすぐ上に表示します。</li>
-    <li>「接続」（C）を選ぶと、箱の各辺の中央に青い丸が出ます。下位にする箱の丸から上位にする箱の丸へドラッグするか、順にクリックします。上位がある箱から上位がない箱へ引いたときは、接続先を下位にするか確認できます。</li>
+    <li>「接続」（C）を選ぶと、箱の各辺の中央に青い丸が出ます。下位にする箱の丸から上位にする箱の丸へドラッグするか、順にクリックします。下辺の丸から別の箱の上辺の丸へ結び、どちらも上位にできる場合は、上位にする箱を選べます。</li>
+    <li>部署間の連携などを示すには「点線接続」（D）を選び、箱を順にクリックするか、つなぎたい辺の青い丸同士をドラッグします。点線は箱の上下関係に影響しません。</li>
+    <li>1つの箱を複数の上位につなげられます。下位の箱から別の上位へ線を引くか、下位の箱の設定で「上位ブロックを追加」から選びます。</li>
+    <li>上位の下辺から下位の上辺につなぐ線は、通常は辺の中央につながります。横長の箱の上辺で線を分けたいときは、その箱の設定で「上辺の接続位置」を「上位の真下に合わせる」に変更します。</li>
     <li>「選択」で線をクリックすると、その場で「線を切断」を選べます。並列の線は、切りたい箱に近いところをクリックすると選び分けられます。</li>
     <li>「選択」で、箱に近いところで線をつかみ、同じ箱の別の辺へドラッグすると、線が出る位置を変えられます。線をクリックして黒い端点を出し、その端点を動かすこともできます。分岐点は幹線上の別の位置に移せます。</li>
-    <li>上位ブロックを付け替えるときは、既存の線の上位側の端点を使います。上位が二つになる接続や、上下関係が循環する接続はできません。</li>
+    <li>上位ブロックは、ブロック設定または線の上位側の端点から1件ずつ付け替えられます。同じ上位への重複や、上下関係が循環する接続はできません。</li>
+    <li>「構成」で別の行へドラッグすると、そのブロックの直属に付け替えられます。直属の上下を逆にするには、現在の上位の行に出る「↑ 上位にする」へドロップするか、ブロック設定の「直属の上位と入れ替える」を使い、変更内容を確認します。</li>
     <li>「分岐」を選んで線をクリックすると、そこから横に伸びるブロックを追加できます。既存の箱を分岐につなげるには、「接続」で青い丸から線までドラッグします。</li>
     <li>分岐ブロックを選ぶと、左右の配置や、線が箱のどの辺につながるかを変更できます。</li>
     <li>「選択」で箱を左クリックすると、ブロック設定の名前欄で編集できます。名前の横にある「太字」と「縦書き」で、箱に表示する文字の太さと向きを切り替えられます。</li>
@@ -134,10 +143,10 @@
   </ul>
   <form method="dialog" class="dialog-actions"><button class="button primary">閉じる</button></form>
 </dialog>
-<dialog id="confirm">
+<dialog id="confirm" aria-labelledby="confirm-title" aria-describedby="confirm-body">
   <h2 id="confirm-title"></h2>
   <p id="confirm-body"></p>
-  <form method="dialog" class="dialog-actions"><button class="button" value="cancel">キャンセル</button><button class="button primary" value="ok">続ける</button></form>
+  <form method="dialog" class="dialog-actions"><button class="button" value="cancel">キャンセル</button><button class="button" value="alternate" hidden></button><button class="button primary" value="ok">続ける</button></form>
 </dialog>
 <input type="file" id="import" accept=".json,application/json" hidden>
 <div class="context-menu" id="node-menu" role="menu" aria-label="ブロックの操作" hidden>

@@ -26,13 +26,16 @@ const MIN_FRAME_LABEL_SIZE = 8;
 const MAX_FRAME_LABEL_SIZE = 72;
 const FRAME_LABEL_INSET = 14;
 const DEFAULT_BLOCK_COLOR = "#ffffff";
+const BLOCK_CORNER_RADIUS = 7;
 const STORE_KEY = "soshikizu-editor.v1";
 const ports = {top:"上", right:"右", bottom:"下", left:"左"};
 const segments = {stem:"親側の線", bar:"中央の線", tail:"子側の線"};
 const defaultConnection = {childPort:"top", parentPort:"bottom"};
+const relatedDash = "1 5";
 const hints = {
   select:"箱の中をドラッグで移動。箱を選ぶとサイズ変更の四角が出ます。新しい線は「接続」（C）。",
   connect:"下位の箱の青い丸から上位の箱の青い丸へドラッグ。丸を順にクリックしてもつなげられます。",
+  related:"点線で結びたい箱を順にクリックするか、青い丸同士をドラッグします。",
   branch:"線をクリックして、分岐ブロックを追加できます。",
   frame:"囲みたい範囲の一隅から、反対側の隅までドラッグします。"
 };
@@ -40,7 +43,7 @@ const hints = {
 const byId = id => document.getElementById(id);
 const ui = Object.fromEntries([
   "header", "editor", "viewport", "world", "diagram", "frames", "frame-grips", "wires", "boxes", "empty", "cut-wire", "wire-grips",
-  "tree", "count", "properties", "inspector-title", "inspector-type", "hint",
+  "tree", "tree-drag-status", "count", "properties", "inspector-title", "inspector-type", "hint",
   "project-title", "save-status", "file-menu", "publish", "viewer", "view-title", "view-help",
   "view-chart", "role-detail", "role-detail-title", "role-detail-body",
   "zoom-value", "toast", "help", "confirm", "confirm-title", "confirm-body", "import", "node-menu"
@@ -51,6 +54,7 @@ const escapeHTML = value => String(value).replace(/[&<>"']/g, c => ({
 const icon = name => '<svg class="ico" aria-hidden="true"><use href="#i-' + name + '"/></svg>';
 const clamp = (value, min, max) => Math.max(min, Math.min(max, value));
 const snap = value => Math.round(value / GRID_SIZE) * GRID_SIZE;
+const roundBlockPosition = value => Math.round(value * 2) / 2;
 
 function starterGraph() {
   return {
@@ -86,11 +90,35 @@ function indexNodes(graph) {
   return new Map(graph.nodes.map(node => [node.id, node]));
 }
 
+function hierarchyLinks(node) {
+  if (!node?.parent) return [];
+  // Older charts refer to the first connection by the child block's ID.
+  return [
+    {id:node.id, child:node.id, parent:node.parent, connection:node.connection ?? null},
+    ...(node.additionalParents ?? []).map(link => ({
+      ...link, id:node.id + ":" + link.parent, child:node.id
+    }))
+  ];
+}
+
+function hierarchyLink(nodes, id) {
+  return id && hierarchyLinks(nodes.get(id.split(":")[0])).find(link => link.id === id);
+}
+
+function upstreamIds(node) {
+  if (node?.branch) return [node.branch.edge.split(":")[0]];
+  return hierarchyLinks(node).map(link => link.parent);
+}
+
 function dependsOn(nodes, startingAt, sought) {
-  for (let id = startingAt; id;) {
+  const pending = [startingAt];
+  const visited = new Set();
+  while (pending.length) {
+    const id = pending.pop();
     if (id === sought) return true;
-    const node = nodes.get(id);
-    id = node?.parent || node?.branch?.edge;
+    if (visited.has(id)) continue;
+    visited.add(id);
+    pending.push(...upstreamIds(nodes.get(id)));
   }
   return false;
 }
@@ -110,8 +138,9 @@ function cleanBlockColor(value) {
 }
 
 function cleanBlockPosition(position, snapToGrid = false) {
+  const round = snapToGrid ? snap : roundBlockPosition;
   return Number.isFinite(position?.x) && Number.isFinite(position?.y)
-    ? point(snapToGrid ? snap(position.x) : Math.round(position.x), snapToGrid ? snap(position.y) : Math.round(position.y)) : null;
+    ? point(round(position.x), round(position.y)) : null;
 }
 
 function cleanBlockSize(size) {
@@ -122,6 +151,17 @@ function cleanBlockSize(size) {
   };
 }
 
+function cleanConnection(connection) {
+  return connection ? {
+    childPort:Object.hasOwn(ports, connection.childPort) ? connection.childPort : defaultConnection.childPort,
+    parentPort:Object.hasOwn(ports, connection.parentPort) ? connection.parentPort : defaultConnection.parentPort
+  } : null;
+}
+
+function relatedWireId({from, to}) {
+  return "related:" + [from, to].sort().join(":");
+}
+
 function normalize(raw) {
   if (!raw || typeof raw.title !== "string" || !Array.isArray(raw.nodes)) throw new Error("Invalid chart");
   const nodes = raw.nodes.map(node => {
@@ -129,23 +169,28 @@ function normalize(raw) {
     const parent = typeof node.parent === "string" ? node.parent : null;
     const branch = node.branch;
     const rootPosition = !parent && !branch && cleanBlockPosition(node.rootPosition, true);
-    const connection = node.connection ? {
-      childPort:Object.hasOwn(ports, node.connection.childPort) ? node.connection.childPort : defaultConnection.childPort,
-      parentPort:Object.hasOwn(ports, node.connection.parentPort) ? node.connection.parentPort : defaultConnection.parentPort
-    } : null;
+    const additional = node.additionalParents ?? [];
+    if (!Array.isArray(additional) || (additional.length && (!parent || branch))) throw new Error("Invalid parents");
+    const additionalParents = additional.map(link => {
+      if (typeof link?.parent !== "string" || !link.parent) throw new Error("Invalid parent");
+      return {parent:link.parent, connection:cleanConnection(link.connection)};
+    });
+    if (branch && typeof branch.edge !== "string") throw new Error("Invalid branch");
     const backgroundColor = cleanBlockColor(node.backgroundColor);
     const size = cleanBlockSize(node.size);
     return {
       id:node.id, label:node.label.trim().slice(0, 100) || "ブロック",
       ...(typeof node.bold === "boolean" ? {bold:node.bold} : {}),
       ...(node.verticalLabel === true ? {verticalLabel:true} : {}),
+      ...(node.alignTopConnections === true ? {alignTopConnections:true} : {}),
       ...(backgroundColor ? {backgroundColor} : {}),
       ...(size ? {size} : {}),
       detail:typeof node.detail === "string" ? node.detail : "",
       parent,
       position:cleanBlockPosition(node.position),
       ...(rootPosition ? {rootPosition} : {}),
-      connection,
+      connection:cleanConnection(node.connection),
+      ...(additionalParents.length ? {additionalParents} : {}),
       branch:branch ? {
         edge:branch.edge,
         side:branch.side === "left" ? "left" : "right",
@@ -157,16 +202,15 @@ function normalize(raw) {
   });
   const index = indexNodes({nodes});
   if (index.size !== nodes.length) throw new Error("Duplicate block ID");
-  for (const {id, parent, branch} of nodes) {
+  for (const node of nodes) {
+    const {id, parent, branch} = node;
     if (parent && (!index.has(parent) || branch)) throw new Error("Invalid parent");
-    if (branch && !index.get(branch.edge)?.parent) throw new Error("Invalid branch");
-    const visited = new Set([id]);
-    for (let upstream = parent || branch?.edge; upstream;) {
-      if (visited.has(upstream)) throw new Error("Circular connection");
-      visited.add(upstream);
-      const node = index.get(upstream);
-      upstream = node?.parent || node?.branch?.edge;
-    }
+    const parents = hierarchyLinks(node).map(link => link.parent);
+    if (parents.some(upper => !index.has(upper)) || new Set(parents).size !== parents.length) throw new Error("Invalid parents");
+    if (branch && !hierarchyLink(index, branch.edge)) throw new Error("Invalid branch");
+  }
+  for (const node of nodes) {
+    if (upstreamIds(node).some(upstream => dependsOn(index, upstream, node.id))) throw new Error("Circular connection");
   }
   const frames = raw.frames === undefined ? [] : raw.frames;
   if (!Array.isArray(frames)) throw new Error("Invalid frames");
@@ -184,7 +228,20 @@ function normalize(raw) {
     return {id, x, y, width, height, ...(label ? {label} : {}),
       ...(labelSize !== DEFAULT_FRAME_LABEL_SIZE ? {labelSize} : {})};
   });
-  return {title:raw.title.trim().slice(0, 100) || "組織図", nodes, frames:normalizedFrames};
+  const relatedLinks = raw.relatedLinks === undefined ? [] : raw.relatedLinks;
+  if (!Array.isArray(relatedLinks)) throw new Error("Invalid related links");
+  const relatedIds = new Set();
+  const normalizedRelated = relatedLinks.map(link => {
+    const {from, to, fromPort, toPort} = link ?? {};
+    if (from === to || !index.has(from) || !index.has(to) || !Object.hasOwn(ports, fromPort) || !Object.hasOwn(ports, toPort)) {
+      throw new Error("Invalid related link");
+    }
+    const id = relatedWireId(link);
+    if (relatedIds.has(id)) throw new Error("Duplicate related link");
+    relatedIds.add(id);
+    return {from, to, fromPort, toPort};
+  });
+  return {title:raw.title.trim().slice(0, 100) || "組織図", nodes, frames:normalizedFrames, relatedLinks:normalizedRelated};
 }
 
 function loadGraph() {
@@ -283,9 +340,15 @@ function portAt(box, side) {
   return point(x + width, y + height / 2);
 }
 
-function autoEdge(parent, child, busY) {
+function hierarchyTopPort(parent, child, connection) {
+  if (!child.alignTopConnections || !usesSharedBus(connection)) return portAt(child, "top");
+  const x = clamp(portAt(parent, "bottom").x, child.x + BLOCK_CORNER_RADIUS, child.x + child.width - BLOCK_CORNER_RADIUS);
+  return point(x, child.y);
+}
+
+function autoEdge(parent, child, busY, connection) {
   const start = portAt(parent, "bottom");
-  const end = portAt(child, "top");
+  const end = hierarchyTopPort(parent, child, connection);
   return makeEdge(child.id, [start, point(start.x, busY), point(end.x, busY), end]);
 }
 
@@ -349,9 +412,9 @@ function segmentClear(a, b, obstacles) {
 
 const outward = {top:point(0, -1), right:point(1, 0), bottom:point(0, 1), left:point(-1, 0)};
 
-function portLead(end, side, obstacles) {
+function portLead(end, side, obstacles, leadGaps = [14, 6, 2, 1]) {
   const vector = outward[side];
-  for (const gap of [14, 6, 2, 1]) {
+  for (const gap of leadGaps) {
     const lead = point(end.x + vector.x * gap, end.y + vector.y * gap);
     if (segmentClear(end, lead, obstacles)) return lead;
   }
@@ -562,23 +625,84 @@ function routedBranches(nodes, edges, boxes) {
   return nodes.filter(node => node.branch).map(node => lines.get(node.id));
 }
 
-function routedEdge(parent, child, busY, connection, obstacles) {
+function routedEdge(parent, child, busY, connection, obstacles, id = child.id) {
   const {parentPort, childPort} = connection || defaultConnection;
   const otherBoxes = obstacles.filter(box => box !== parent && box !== child);
-  const standard = autoEdge(parent, child, busY);
-  if (parentPort === "bottom" && childPort === "top" &&
-      busY > standard.points[0].y && busY < standard.points.at(-1).y &&
-      clearPath(standard.points, otherBoxes)) return standard;
-  const start = portAt(parent, parentPort), end = portAt(child, childPort);
-  const exit = portLead(start, parentPort, obstacles.filter(box => box !== parent));
-  const entry = portLead(end, childPort, obstacles.filter(box => box !== child));
-  return makeEdge(child.id, routeBetween(exit, entry, obstacles, {prefix:[start], suffix:[end]}));
+  const standard = autoEdge(parent, child, busY, connection);
+  if (usesSharedBus(connection) && busY > standard.points[0].y && busY < standard.points.at(-1).y &&
+    clearPath(standard.points, otherBoxes)) return {...standard, id};
+  const end = childPort === "top" ? standard.points.at(-1) : undefined;
+  return makeEdge(id, routePorts(parent, parentPort, child, childPort, obstacles, {end}));
 }
 
-function sharedBusY(parent, children) {
+function routePorts(from, fromPort, to, toPort, obstacles, {leadGaps, end = portAt(to, toPort)} = {}) {
+  const start = portAt(from, fromPort);
+  const exit = portLead(start, fromPort, obstacles.filter(box => box !== from), leadGaps);
+  const entry = portLead(end, toPort, obstacles.filter(box => box !== to), leadGaps);
+  return routeBetween(exit, entry, obstacles, {prefix:[start], suffix:[end]});
+}
+
+function relatedPath({from, to, fromPort, toPort}, boxes, obstacles, edges) {
+  const first = boxes.get(from), last = boxes.get(to);
+  const maxLead = Math.max(1, distance(portAt(first, fromPort), portAt(last, toPort)) / 3);
+  const leadGaps = [14, 6, 2, 1].filter(gap => gap <= maxLead);
+  const points = compactPath(routePorts(first, fromPort, last, toPort, obstacles, {leadGaps}));
+  const direct = [edges.get(from), edges.get(to), edges.get(from + ":" + to), edges.get(to + ":" + from)].filter(Boolean);
+  const start = points[0], end = points.at(-1);
+  const coversPorts = ({points}) =>
+    !distance(points[0], start) && !distance(points.at(-1), end) ||
+    !distance(points[0], end) && !distance(points.at(-1), start);
+  const solid = direct.find(coversPorts);
+  if (!solid || wireStrokes([solid, {points}])[1]) return points;
+
+  // Make a coincident point-to-point connection visible without moving either port.
+  const longest = points.slice(1).reduce((index, p, i) =>
+    distance(points[i], p) > distance(points[index], points[index + 1]) ? i : index, 0);
+  const a = points[longest], b = points[longest + 1];
+  const obstruction = {x:(a.x + b.x) / 2 - 2, y:(a.y + b.y) / 2 - 2, width:4, height:4};
+  return compactPath(routePorts(first, fromPort, last, toPort, [...obstacles, obstruction], {leadGaps}));
+}
+
+function usesSharedBus(connection) {
+  const {parentPort, childPort} = connection || defaultConnection;
+  return parentPort === "bottom" && childPort === "top";
+}
+
+function sharedBusY(parent, children, obstacles) {
   const bottom = parent.y + parent.height;
-  const below = children.map(child => child.y).filter(y => y > bottom);
-  return (bottom + Math.min(...below, Infinity)) / 2;
+  const eligible = children.filter(({box, connection}) => box.y > bottom && usesSharedBus(connection));
+  const preferred = (bottom + Math.min(...eligible.map(({box}) => box.y), Infinity)) / 2;
+  if (eligible.length < 2) return preferred;
+
+  const routes = eligible.map(({box, connection}) => ({box, connection, obstacles:obstacles.filter(other => other !== parent && other !== box)}));
+  const countClear = y => routes.filter(({box, connection, obstacles}) =>
+    y < box.y && clearPath(autoEdge(parent, box, y, connection).points, obstacles)).length;
+  let bestY = preferred;
+  let bestCount = countClear(preferred);
+  if (bestCount === eligible.length) return bestY;
+
+  // If the midpoint is blocked, look along the edges of nearby boxes for a common clear run.
+  const ends = [portAt(parent, "bottom"), ...eligible.map(({box, connection}) => hierarchyTopPort(parent, box, connection))];
+  const left = Math.min(...ends.map(({x}) => x));
+  const right = Math.max(...ends.map(({x}) => x));
+  const limit = Math.max(...eligible.map(({box}) => box.y));
+  const candidates = new Set([bottom + 0.5, ...eligible.map(({box}) => box.y - 0.5)]);
+  for (const box of obstacles) {
+    if (box.x - 1 >= right || box.x + box.width + 1 <= left) continue;
+    candidates.add(box.y - 1);
+    candidates.add(box.y + box.height + 1);
+  }
+  const levels = [...candidates].filter(y => y > bottom && y < limit)
+    .sort((a, b) => Math.abs(a - preferred) - Math.abs(b - preferred) || a - b);
+  for (const y of levels) {
+    const count = countClear(y);
+    if (count > bestCount) {
+      bestCount = count;
+      bestY = y;
+      if (bestCount === eligible.length) break;
+    }
+  }
+  return bestY;
 }
 
 function placeBlocks(graph) {
@@ -613,7 +737,8 @@ function placeBlocks(graph) {
       ? (portAt(childBoxes[0], "top").x + portAt(childBoxes.at(-1), "top").x) / 2
       : left + getWidth(node) / 2;
     const {width, height} = blocks.get(node.id);
-    const box = {id:node.id, x:snap(center - width / 2), y:top, width, height, depth};
+    const box = {id:node.id, x:snap(center - width / 2), y:top, width, height, depth,
+      alignTopConnections:node.alignTopConnections};
     result.set(node.id, box);
     return box;
   }
@@ -623,7 +748,7 @@ function placeBlocks(graph) {
       const kids = children.get(id);
       if (!kids.length) continue;
       const busY = (box.y + box.height + result.get(kids[0].id).y) / 2;
-      for (const {id:child} of kids) edges.set(child, autoEdge(box, result.get(child), busY));
+      for (const {id:child, connection} of kids) edges.set(child, autoEdge(box, result.get(child), busY, connection));
     }
   }
 
@@ -644,15 +769,23 @@ function placeBlocks(graph) {
   }
   addEdges(boxes);
 
+  const index = indexNodes(graph);
+  function branchAnchor(id) {
+    if (edges.has(id)) return edges.get(id);
+    const link = hierarchyLink(index, id);
+    const parent = boxes.get(link?.parent);
+    const child = boxes.get(link?.child);
+    if (parent && child) return autoEdge(parent, child, (parent.y + parent.height + child.y) / 2, link.connection);
+  }
   let waiting = graph.nodes.filter(node => node.branch);
   while (waiting.length) {
-    const ready = waiting.filter(node => edges.has(node.branch.edge));
+    const ready = waiting.filter(node => branchAnchor(node.branch.edge));
     if (!ready.length) break;
     for (const node of ready) {
       const config = node.branch;
-      const anchor = edges.get(config.edge);
+      const anchor = branchAnchor(config.edge);
       const start = branchPoint(anchor, config.segment, config.at);
-      const target = boxes.get(config.edge);
+      const target = boxes.get(hierarchyLink(index, config.edge).child);
       const local = new Map();
       const root = place(node, 0, 0, target.depth, local);
       const direction = config.side === "left" ? -1 : 1;
@@ -705,19 +838,29 @@ function layout(graph, frame = null) {
   const {boxes, children, roots, labels} = placeBlocks(graph);
   const obstacles = Array.from(boxes.values());
   const edges = new Map();
-  for (const [id, kids] of children) {
-    if (!kids.length) continue;
+  const linksByParent = new Map(graph.nodes.map(node => [node.id, []]));
+  for (const node of graph.nodes) {
+    for (const link of hierarchyLinks(node)) linksByParent.get(link.parent).push(link);
+  }
+  for (const [id, links] of linksByParent) {
+    if (!links.length) continue;
     const parent = boxes.get(id);
-    const busY = sharedBusY(parent, kids.map(child => boxes.get(child.id)));
-    for (const child of kids) {
-      edges.set(child.id, routedEdge(parent, boxes.get(child.id), busY, child.connection, obstacles));
+    const busY = sharedBusY(parent, links.map(link => ({box:boxes.get(link.child), connection:link.connection})), obstacles);
+    for (const link of links) {
+      edges.set(link.id, routedEdge(parent, boxes.get(link.child), busY, link.connection, obstacles, link.id));
     }
   }
   const branches = routedBranches(graph.nodes, edges, boxes);
+  const related = new Map((graph.relatedLinks ?? []).map(link => {
+    const id = relatedWireId(link);
+    const points = relatedPath(link, boxes, obstacles, edges);
+    return [id, {id, link, points}];
+  }));
   const points = [
     ...Array.from(boxes.values(), box => [point(box.x, box.y), point(box.x + box.width, box.y + box.height)]).flat(),
     ...Array.from(edges.values()).flatMap(edge => edge.points),
     ...branches.flatMap(branch => branch.points),
+    ...Array.from(related.values()).flatMap(line => line.points),
     ...(graph.frames ?? []).flatMap(frame => {
       const {x, y, width, height} = frame;
       const corners = [point(x, y), point(x + width, y + height)];
@@ -735,8 +878,9 @@ function layout(graph, frame = null) {
     line.points = translate(line.points);
     line.start = line.points[0];
   }
+  for (const line of related.values()) line.points = translate(line.points);
   return {
-    boxes, edges, branches, children, roots, labels, origin:point(x, y),
+    boxes, edges, branches, related, children, roots, labels, linksByParent, origin:point(x, y),
     width:Math.ceil(Math.max(BOX_WIDTH, ...points.map(p => p.x)) + x + PADDING),
     height:Math.ceil(Math.max(BOX_HEIGHT, ...points.map(p => p.y)) + y + PADDING)
   };
@@ -802,6 +946,7 @@ let chosenWire = null;
 let wireEdit = null;
 let selectedFrame = null;
 let drag = null;
+let treeDrag = null;
 let suppressDragClick = false;
 let zoom = 1;
 let autoFit = true;
@@ -874,9 +1019,38 @@ function getNewNode(label, parent = null, branch = null) {
   return {id:getNewId("b-"), label, detail:"", parent, branch};
 }
 
-function clearInactiveEdges(nextNodes) {
-  const byId = new Map(nextNodes.map(node => [node.id, node]));
-  return nextNodes.map(node => node.branch && !byId.get(node.branch.edge)?.parent ? {...node, branch:null} : node);
+function changeHierarchyLink(node, replacedId, parent, connection, remappedEdges) {
+  const links = hierarchyLinks(node);
+  const replaced = links.findIndex(link => link.id === replacedId);
+  if (parent) {
+    const link = {id:replacedId, parent, connection};
+    if (replaced === -1) links.push(link);
+    else links[replaced] = link;
+  } else if (replaced !== -1) {
+    links.splice(replaced, 1);
+    remappedEdges.set(replacedId, null);
+  }
+  for (const [index, link] of links.entries()) {
+    const id = index === 0 ? node.id : node.id + ":" + link.parent;
+    if (link.id && link.id !== id) remappedEdges.set(link.id, id);
+  }
+  const [first, ...rest] = links;
+  const next = {...node, parent:first?.parent ?? null, connection:first?.connection ?? null};
+  if (first) delete next.rootPosition;
+  if (rest.length) next.additionalParents = rest.map(({parent, connection}) => ({parent, connection}));
+  else delete next.additionalParents;
+  return next;
+}
+
+function updateBranchReferences(nextNodes, remappedEdges) {
+  const index = indexNodes({nodes:nextNodes});
+  return nextNodes.map(node => {
+    if (!node.branch) return node;
+    const previous = node.branch.edge;
+    const edge = remappedEdges.has(previous) ? remappedEdges.get(previous) : previous;
+    if (!hierarchyLink(index, edge)) return {...node, branch:null};
+    return edge === previous ? node : {...node, branch:{...node.branch, edge}};
+  });
 }
 
 function addBlock(parent = null, branch = null) {
@@ -900,17 +1074,21 @@ function addBlock(parent = null, branch = null) {
   focusName();
 }
 
-function connectionProblem(source, parent, branch, replace = false) {
-  const anchor = parent || branch?.edge;
+function connectionProblem(source, parent, branch, replaceEdge = null) {
+  const branchLink = branch && hierarchyLink(nodes, branch.edge);
+  if (branch && !branchLink) return "分岐元には階層をつなぐ線を選んでください。";
+  const anchor = parent || branchLink?.child;
   if (anchor && dependsOn(nodes, anchor, source)) {
     return source === anchor ? "同じブロックにはつなげられません。" : "この接続では上下関係が循環します。";
   }
-  if (branch && !nodes.get(branch.edge)?.parent) return "分岐元には階層をつなぐ線を選んでください。";
   const node = nodes.get(source);
-  if (!replace && anchor && node?.parent && node.parent !== parent) {
-    return "上位ブロックは1つです。付け替えるには既存の線の端を動かしてください。";
+  if (branch && node?.parent) {
+    return "上位ブロックにつながっています。線から分岐させるには上位との接続を解除してください。";
   }
-  if (!replace && anchor && node?.branch && node.branch.edge !== branch?.edge) {
+  if (parent && hierarchyLinks(node).some(link => link.parent === parent && link.id !== replaceEdge)) {
+    return "この上位ブロックにはすでにつながっています。接続位置を変えるには線の端を動かしてください。";
+  }
+  if (!replaceEdge && anchor && node?.branch && node.branch.edge !== branch?.edge) {
     return "すでに分岐でつながっています。付け替えるには既存の線の端を動かしてください。";
   }
   return "";
@@ -938,52 +1116,104 @@ function keepBlockPositions(next, resized) {
   }
 }
 
-function connectBlock(source, parent, branch = null, connection = null, {replace = false} = {}) {
-  const problem = connectionProblem(source, parent, branch, replace);
+function connectBlock(source, parent, branch = null, connection = null, {replaceEdge = null} = {}) {
+  const problem = connectionProblem(source, parent, branch, replaceEdge);
   if (problem) {
     notify(problem);
     return false;
   }
   const existing = nodes.get(source);
-  const previous = existing.connection || defaultConnection;
+  const replaced = hierarchyLink(nodes, replaceEdge);
+  const previous = replaced?.connection || defaultConnection;
   const nextPorts = connection || defaultConnection;
-  const samePorts = parent && parent === existing.parent &&
+  const samePorts = parent && parent === replaced?.parent &&
     previous.childPort === nextPorts.childPort && previous.parentPort === nextPorts.parentPort;
   const sameBranch = branch && existing.branch && Object.keys(branch).every(key => branch[key] === existing.branch[key]);
-  const nextNodes = graph.nodes.map(node =>
-    node.id === source ? {...node, parent, branch, connection:parent ? connection : null,
-      rootPosition:parent || branch ? undefined : node.rootPosition} : node
-  );
-  const next = replace && (samePorts || sameBranch) ? graph : keepBlockPositions({...graph, nodes:clearInactiveEdges(nextNodes)});
+  const remappedEdges = new Map();
+  const nextNodes = graph.nodes.map(node => {
+    if (node.id !== source) return node;
+    if (branch) return {...node, branch, rootPosition:undefined};
+    if (node.branch) return {...node, branch:null};
+    return changeHierarchyLink(node, replaceEdge, parent, connection, remappedEdges);
+  });
+  const next = samePorts || sameBranch ? graph :
+    keepBlockPositions({...graph, nodes:updateBranchReferences(nextNodes, remappedEdges)});
   setMode("select", false);
   commit(next, {select:source});
   reveal(source);
   return true;
 }
 
+function planTreeDrop(source, target) {
+  if (!source || !target || source.id === target.id) return null;
+  if (source.branch) return {problem:"分岐元はブロック設定の「分岐する線」で変更できます。"};
+  if (source.additionalParents?.length) return {problem:"複数の上位があります。変更する接続を図かブロック設定で選んでください。"};
+  const reverse = source.parent === target.id;
+  if (reverse && target.branch) return {problem:"上位ブロックが線からの分岐につながっています。"};
+  if (reverse && target.additionalParents?.length) return {problem:"入れ替え先のブロックに複数の上位があります。図かブロック設定で接続を変更してください。"};
+  const branch = graph.nodes.find(node => node.branch &&
+    (node.branch.edge === source.id || reverse && node.branch.edge === target.id));
+  if (branch) return {problem:"「" + branch.label + "」の分岐元が変わるため、ここにはドロップできません。"};
+  const problem = reverse ? "" : connectionProblem(source.id, target.id, null, source.parent ? source.id : null);
+  return problem ? {problem} : {source, target, reverse};
+}
+
+function confirmTreeReversal({source, target}) {
+  const before = graph;
+  const upper = target.parent ? "「" + nodes.get(target.parent).label + "」" : "最上位";
+  const from = "「" + target.label + "」";
+  const to = "「" + source.label + "」";
+  const message = "変更前　" + upper + " → " + from + " → " + to +
+    "\n変更後　" + upper + " → " + to + " → " + from +
+    "\nほかの直属のつながりと箱の位置はそのままです。";
+  confirmAction("直属の親子を逆にする", message, () => {
+    if (graph !== before) return;
+    const {childPort, parentPort} = source.connection || defaultConnection;
+    const nextNodes = graph.nodes.map(node => {
+      if (node.id === source.id) {
+        return {...node, parent:target.parent, rootPosition:target.rootPosition,
+          connection:target.parent ? target.connection ?? null : null};
+      }
+      if (node.id === target.id) {
+        return {...node, parent:source.id, rootPosition:undefined, connection:{childPort:parentPort, parentPort:childPort}};
+      }
+      return node;
+    });
+    const next = keepBlockPositions({...graph, nodes:nextNodes});
+    setMode("select", false);
+    commit(next, {select:source.id});
+    reveal(source.id);
+  }, "親子を逆にする");
+}
+
 function removeBlock(id) {
-  const nextNodes = graph.nodes.filter(node => node.id !== id).map(node =>
-    node.parent === id ? {...node, parent:null} : node
-  );
+  const remappedEdges = new Map();
+  const nextNodes = graph.nodes.filter(node => node.id !== id).map(node => {
+    const link = hierarchyLinks(node).find(link => link.parent === id);
+    return link ? changeHierarchyLink(node, link.id, null, null, remappedEdges) : node;
+  });
   pending = null;
-  commit({...graph, nodes:clearInactiveEdges(nextNodes)}, {select:null});
+  const relatedLinks = (graph.relatedLinks ?? []).filter(link => link.from !== id && link.to !== id);
+  if (drawing.related.has(chosenWire?.id)) {
+    chosenWire = null;
+    wireEdit = null;
+  }
+  commit({...graph, nodes:updateBranchReferences(nextNodes, remappedEdges), relatedLinks}, {select:null});
   notify("ブロックを削除しました。");
 }
 
 function cutWire() {
-  const id = chosenWire?.id;
-  if (!id) return;
-  const disconnected = graph.nodes.map(node => node.id === id
-    ? {...node, parent:null, branch:null, connection:null} : node);
-  const nextNodes = clearInactiveEdges(disconnected).map(node => {
-    if (node.position || node.id !== id && !(nodes.get(node.id).branch && !node.branch)) return node;
-    const box = drawing.boxes.get(node.id);
-    return {...node, position:point(box.x - drawing.origin.x, box.y - drawing.origin.y)};
-  });
-  chosenWire = null;
-  wireEdit = null;
-  commit(keepBlockPositions({...graph, nodes:nextNodes}), {select:id});
-  notify("線を切断しました。");
+  const edge = chosenWire?.id;
+  if (!edge) return;
+  const related = drawing.related.get(edge);
+  if (related) {
+    setMode("select", false);
+    commit({...graph, relatedLinks:graph.relatedLinks.filter(link => link !== related.link)}, {select:related.link.from});
+    notify("点線を切断しました。");
+    return;
+  }
+  const child = hierarchyLink(nodes, edge)?.child ?? edge;
+  if (connectBlock(child, null, null, null, {replaceEdge:edge})) notify("線を切断しました。");
 }
 
 function setMode(next, redraw = true) {
@@ -997,13 +1227,18 @@ function setMode(next, redraw = true) {
   if (redraw) render();
 }
 
+function isConnecting() {
+  return mode === "connect" || mode === "related";
+}
+
 function updateCanvasTool(rewire = wireEdit) {
   ui.viewport.dataset.mode = rewire ? "rewire" : mode;
   ui.viewport.toggleAttribute("data-wire-junction", rewire?.wireEnd === "junction");
   ui.viewport.toggleAttribute("data-wiring", mode === "connect" && !!pending);
+  const related = drawing.related.get(rewire?.edgeId)?.link;
   for (const box of ui.boxes.querySelectorAll("[data-node]")) {
     const showPorts = rewire ? rewire.wireEnd === "parent" ||
-      rewire.wireEnd !== "junction" && rewire.source === box.dataset.node : mode === "connect";
+      rewire.wireEnd !== "junction" && (related?.[rewire.wireEnd] ?? rewire.source) === box.dataset.node : isConnecting();
     box.classList.toggle("port-targets", showPorts);
     for (const port of box.querySelectorAll("[data-handle]")) port.tabIndex = showPorts ? 0 : -1;
   }
@@ -1015,6 +1250,7 @@ function selectBlock(id) {
   selectedFrame = null;
   selected = id;
   updateCanvasTool();
+  endTreeDrag();
   ui.tree.innerHTML = treeContent();
   renderInspector();
   renderFrames();
@@ -1064,20 +1300,65 @@ function treeContent() {
   let html = "";
   function visit(node, depth) {
     const active = node.id === selected;
-    html += '<button type="button" class="tree-row' + (active ? ' active' : '') + '" style="--depth:' + Math.min(7, depth) +
-      '" data-select="' + node.id + '" aria-pressed="' + active + '" title="' + escapeHTML(node.label) + '">' +
-      icon(node.branch ? "branch" : "box") + '<span class="row-label">' + escapeHTML(node.label) + '</span></button>';
-    for (const branch of branchByEdge.get(node.id) || []) visit(branch, depth);
+    const parents = node.additionalParents?.length ? hierarchyLinks(node) : [];
+    const title = parents.length ? node.label + "（上位：" + parents.map(link => nodes.get(link.parent).label).join("、") + "）" : node.label;
+    html += '<div class="tree-item"><button type="button" draggable="true" class="tree-row' +
+      (active ? ' active' : '') + '" style="--depth:' + Math.min(7, depth) +
+      '" data-select="' + node.id + '" aria-pressed="' + active + '" title="' + escapeHTML(title) + '">' +
+      icon(node.branch ? "branch" : "box") + '<span class="row-label">' + escapeHTML(node.label) + '</span>' +
+      (parents.length ? '<span class="tree-parent-count">上位' + parents.length + '件</span>' : '') +
+      '<span class="tree-drag-grip" aria-hidden="true">⠿</span></button>' +
+      '<span class="tree-reverse-target" hidden>↑ 上位にする</span></div>';
+    for (const link of hierarchyLinks(node)) {
+      for (const branch of branchByEdge.get(link.id) || []) visit(branch, depth);
+    }
     for (const child of drawing.children.get(node.id)) visit(child, depth + 1);
   }
   for (const root of drawing.roots) visit(root, 0);
   return html;
 }
 
+function showTreeDrop(item, state, message) {
+  if (treeDrag.item !== item) treeDrag.item?.removeAttribute("data-drop");
+  treeDrag.item = item;
+  if (state) item.dataset.drop = state;
+  else item?.removeAttribute("data-drop");
+  const status = ui["tree-drag-status"];
+  if (status.textContent !== message) status.textContent = message;
+}
+
+function endTreeDrag() {
+  if (!treeDrag) return;
+  showTreeDrop(null, null, "");
+  treeDrag.row.classList.remove("tree-drag-source");
+  if (treeDrag.reverseTarget) {
+    treeDrag.reverseTarget.hidden = true;
+    treeDrag.reverseTarget.parentElement.classList.remove("tree-item-reversible");
+  }
+  treeDrag = null;
+}
+
+function treeDropAt(element) {
+  const item = element.closest(".tree-item");
+  const row = item?.firstElementChild;
+  const source = nodes.get(treeDrag.row.dataset.select);
+  const target = nodes.get(row?.dataset.select);
+  const plan = planTreeDrop(source, target);
+  if (!plan) return {item:null, message:treeDrag.hint};
+  if (plan.problem) return {item, state:"blocked", message:plan.problem};
+  if (plan.reverse) {
+    const message = "「" + source.label + "」を「" + target.label + "」の上位にする";
+    return element.closest(".tree-reverse-target")
+      ? {item, state:"reverse", message, plan} : {item, message:message + "には、右の枠へドロップします。"};
+  }
+  return {item, state:"move", message:"「" + source.label + "」を「" + target.label + "」の直属にする", plan};
+}
+
 function renderInspector() {
   const node = nodes.get(selected);
-  ui["inspector-title"].textContent = selectedFrame ? "点線枠の設定" : "ブロック設定";
-  ui["inspector-type"].textContent = !node ? "" : node.branch ? "分岐" : node.parent ? "階層" : "最上位";
+  const related = drawing.related.get(chosenWire?.id)?.link;
+  ui["inspector-title"].textContent = selectedFrame ? "点線枠の設定" : related ? "点線接続" : "ブロック設定";
+  ui["inspector-type"].textContent = !node ? "" : node.branch ? "分岐" : node.additionalParents?.length ? "複数の上位" : node.parent ? "階層" : "最上位";
   if (selectedFrame) {
     const frame = graph.frames.find(frame => frame.id === selectedFrame);
     ui.properties.innerHTML = '<label class="field"><span>名前（任意）</span><input id="frame-label" type="text" maxlength="' +
@@ -1089,13 +1370,18 @@ function renderInspector() {
       icon("trash") + '点線枠を削除</button></div>';
     return;
   }
+  if (related) {
+    ui.properties.innerHTML = '<p class="connection-label">' + escapeHTML(relatedLabel(related)) + '</p>' +
+      '<div class="inspector-actions"><button type="button" class="button delete-button" data-action="cut-wire">' +
+      icon("trash") + '点線を切断</button></div>';
+    return;
+  }
   if (!node) {
     ui.properties.innerHTML = '<p class="selected-tip">' + icon("info") + '図または構成一覧でブロックを選ぶと、名前やつながり方を編集できます。</p>';
     return;
   }
   const option = (value, label, current) =>
     '<option value="' + value + '"' + (value === current ? ' selected' : '') + '>' + escapeHTML(label) + '</option>';
-  const parentOptions = graph.nodes.filter(item => !dependsOn(nodes, item.id, node.id)).map(item => option(item.id, item.label, node.parent));
   const box = drawing.boxes.get(node.id);
   let fields = '<div class="field"><span><label for="node-label">名前</label></span><div class="name-controls">' +
     '<input id="node-label" type="text" value="' + escapeHTML(node.label) + '" maxlength="100" autocomplete="off">' +
@@ -1114,8 +1400,8 @@ function renderInspector() {
     '<button type="button" class="button" data-action="reset-node-size"' + (node.size ? '' : ' disabled') + '>標準の大きさに戻す</button></div>';
   if (node.branch) {
     const {edge, side, port, segment, at} = node.branch;
-    const available = graph.nodes.filter(item => item.parent && !dependsOn(nodes, item.id, node.id));
-    const relationships = available.map(item => option(item.id, nodes.get(item.parent).label + " → " + item.label, edge));
+    const available = graph.nodes.filter(item => item.parent && !dependsOn(nodes, item.id, node.id)).flatMap(hierarchyLinks);
+    const relationships = available.map(link => option(link.id, nodes.get(link.parent).label + " → " + nodes.get(link.child).label, edge));
     fields += '<label class="field"><span>分岐する線</span><select id="branch-edge">' + relationships.join("") + '</select></label>' +
       '<label class="field"><span>自動配置の方向</span><select id="branch-side">' + option("left", "左側", side) +
       option("right", "右側", side) + '</select></label>';
@@ -1130,8 +1416,32 @@ function renderInspector() {
       Object.entries(segments).filter(([key]) => hasBar || key !== "bar").map(([key, label]) => option(key, label, segment === "bar" && !hasBar ? "stem" : segment)).join("") +
       '</select></label><label class="field"><span>区間内の位置</span><input id="branch-ratio" type="range" min="4" max="96" value="' + clamp(Math.round(at * 100), 4, 96) + '"></label></div>';
   } else {
-    fields += '<label class="field"><span>上位ブロック</span><select id="parent-select">' +
-      option("", "なし", node.parent || "") + parentOptions.join("") + '</select></label>';
+    const links = hierarchyLinks(node);
+    const upperIds = new Set(links.map(link => link.parent));
+    const candidates = graph.nodes.filter(item => !dependsOn(nodes, item.id, node.id));
+    const available = candidates.filter(item => !upperIds.has(item.id));
+    const selectParent = (link, index) => {
+      const label = links.length > 1 ? "上位ブロック " + (index + 1) : "上位ブロック";
+      const current = link?.parent ?? "";
+      const options = candidates.filter(item => item.id === current || !upperIds.has(item.id));
+      const id = index ? "parent-select-" + index : "parent-select";
+      return '<label class="field"><span>' + label + '</span><select id="' + id + '" data-parent-edge="' +
+        (link?.id ?? "") + '">' + option("", link ? "接続を外す" : "なし", current) +
+        options.map(item => option(item.id, item.label, current)).join("") + '</select></label>';
+    };
+    fields += links.length ? links.map(selectParent).join("") : selectParent(null, 0);
+    if (links.length && available.length) {
+      fields += '<label class="field"><span>上位ブロックを追加</span><select id="add-parent-select" data-parent-edge="">' +
+        option("", "選択してください", "") + available.map(item => option(item.id, item.label, "")).join("") + '</select></label>';
+    }
+    if (node.alignTopConnections || links.some(link => usesSharedBus(link.connection))) {
+      const current = node.alignTopConnections ? "aligned" : "center";
+      fields += '<label class="field"><span>上辺の接続位置</span><select id="top-connection-position">' +
+        option("center", "中央", current) + option("aligned", "上位の真下に合わせる", current) + '</select></label>';
+    }
+    if (links.length === 1 && !nodes.get(node.parent).additionalParents?.length) {
+      fields += '<button type="button" class="button" data-action="reverse-parent">直属の上位と入れ替える</button>';
+    }
   }
   fields += '<div class="details-group"><label class="field"><span>役職・部署の詳細</span><textarea id="node-detail" rows="4" placeholder="担当業務や役割など">' +
     escapeHTML(node.detail) + '</textarea></label></div>' +
@@ -1228,22 +1538,33 @@ function renderFrames(scene = drawing) {
   if (focus && editable) focusFrame(focus);
 }
 
+function relatedLabel({from, to}) {
+  return nodes.get(from).label + " と " + nodes.get(to).label;
+}
+
 function renderWires(scene = drawing, movingWire = null) {
   const lines = [...scene.edges.values(), ...scene.branches];
+  const related = [...scene.related.values()];
   const activeId = chosenWire?.id ?? (nodes.get(selected)?.branch ? selected : null);
-  const active = lines.find(line => line.id === activeId);
+  const active = scene.related.get(activeId) ?? lines.find(line => line.id === activeId);
   const normal = lines.filter(line => line !== active);
   const moving = normal.findIndex(line => line.id === movingWire);
   // During rewiring, leave shared portions visible on the other connections.
   if (moving !== -1) normal.push(...normal.splice(moving, 1));
   const wire = (id, d, highlighted = false) => '<path class="wire' +
-    (scene.edges.has(id) ? '' : ' branch-wire') + (highlighted ? ' active-wire' : '') +
-    '" data-line-id="' + id + '" d="' + d + '"/>';
+    (!scene.edges.has(id) && !scene.related.has(id) ? ' branch-wire' : '') + (highlighted ? ' active-wire' : '') +
+    '" data-line-id="' + id + '" d="' + d + '"' +
+    (scene.related.has(id) ? ' stroke-dasharray="' + relatedDash + '"' : '') + '/>';
   const visible = wireStrokes(normal).map((d, i) => wire(normal[i].id, d)).join("");
   let targets = "";
   for (const {id, points} of lines) {
     targets += '<path class="wire-hit' + (scene.edges.has(id) ? '' : ' branch-hit') +
       '" data-edge="' + id + '" d="' + pathD(points) + '"/>';
+  }
+  for (const {id, link, points} of related) {
+    targets += '<path class="wire-hit related-hit" data-edge="' + id + '" d="' + pathD(points) + '"' +
+      (mode === "select" ? ' role="button" tabindex="0" aria-label="' + escapeHTML(relatedLabel(link) + 'の点線') + '" aria-pressed="' +
+        (activeId === id) + '"' : ' aria-hidden="true"') + '/>';
   }
   const junctions = branchJunctions(scene.branches).map(({x, y}) =>
     '<circle class="junction" cx="' + x + '" cy="' + y + '" r="2.9"/>'
@@ -1251,11 +1572,17 @@ function renderWires(scene = drawing, movingWire = null) {
   ui.wires.setAttribute("viewBox", "0 0 " + scene.width + " " + scene.height);
   ui.wires.setAttribute("width", scene.width);
   ui.wires.setAttribute("height", scene.height);
-  ui.wires.innerHTML = visible + (active ? wire(active.id, pathD(active.points), true) : '') +
+  const relatedVisible = related.filter(line => line !== active).map(line => wire(line.id, pathD(line.points))).join("");
+  ui.wires.innerHTML = visible + relatedVisible + (active ? wire(active.id, pathD(active.points), true) : '') +
     junctions + targets + '<path class="preview-wire" id="preview-wire" d=""/>';
 }
 
 function wireEnds(id) {
+  const related = drawing.related.get(id);
+  if (related) return [
+    [related.points[0], "from", nodes.get(related.link.from).label + "側の接続位置を変更"],
+    [related.points.at(-1), "to", nodes.get(related.link.to).label + "側の接続位置を変更"]
+  ];
   const edge = drawing.edges.get(id);
   if (edge) return [
     [edge.points[0], "parent", "上位ブロック側の接続位置を変更"],
@@ -1275,11 +1602,22 @@ function renderWireControls() {
   button.hidden = !ends.length;
   grips.innerHTML = "";
   if (!ends.length) return;
-  button.style.left = chosenWire.point.x + "px";
-  button.style.top = Math.max(35, chosenWire.point.y - 9) + "px";
+  const {x, y} = chosenWire.point;
+  const bottom = Math.max(35, y - 9);
+  const halfWidth = button.offsetWidth / 2;
+  const clearance = halfWidth + 14;
+  const gripXs = ends.map(([position]) => position)
+    .filter(position => position.y >= bottom - button.offsetHeight - 12 && position.y <= bottom + 12)
+    .map(position => position.x);
+  const buttonXs = [x, ...gripXs.flatMap(gripX => [gripX - clearance, gripX + clearance])]
+    .sort((a, b) => Math.abs(a - x) - Math.abs(b - x));
+  const buttonX = buttonXs.find(candidate => candidate >= halfWidth && candidate <= drawing.width - halfWidth &&
+    gripXs.every(gripX => Math.abs(gripX - candidate) >= clearance));
+  button.style.left = (buttonX ?? x) + "px";
+  button.style.top = bottom + "px";
   grips.innerHTML = ends.map(([position, side, label]) => '<button type="button" class="wire-grip" data-wire-end="' +
-    side + '" style="left:' + position.x + 'px;top:' + position.y + 'px" title="' + label +
-    '（クリックまたはドラッグ）" aria-label="' + label + '" aria-pressed="' + (wireEdit?.wireEnd === side) + '"></button>').join("");
+    side + '" style="left:' + position.x + 'px;top:' + position.y + 'px" title="' + escapeHTML(label) +
+    '（クリックまたはドラッグ）" aria-label="' + escapeHTML(label) + '" aria-pressed="' + (wireEdit?.wireEnd === side) + '"></button>').join("");
 }
 
 function renderBoxes() {
@@ -1353,16 +1691,21 @@ function zoomBy(change) {
 }
 
 function setHint() {
-  const wire = nodes.get(chosenWire?.id);
+  const related = drawing.related.get(chosenWire?.id)?.link;
+  const link = hierarchyLink(nodes, chosenWire?.id);
+  const wire = link ? nodes.get(link.parent).label + " → " + nodes.get(link.child).label :
+    nodes.get(chosenWire?.id)?.label;
   ui.hint.textContent = wireEdit ? wireEditHint(wireEdit.wireEnd) :
-    wire ? wire.label + "の線を選択中。黒い端点をクリックまたはドラッグ。" :
+    related ? "「" + relatedLabel(related) + "」の点線を選択中。黒い端点をクリックまたはドラッグ。" :
+    wire ? "「" + wire + "」の線を選択中。黒い端点をクリックまたはドラッグ。" :
     selectedFrame && mode === "select" ? "点線をドラッグで移動。四隅をドラッグで大きさを変更できます。" :
     selected && mode === "select" ? "箱の中をドラッグで移動、四角でサイズ変更。新しい線は「接続」（C）。" :
-    pending ? "上位の箱の青い丸か、分岐元にする線を選んでください。" : hints[mode];
+    pending ? (mode === "related" ? "点線のつなぎ先を選んでください。" : "上位の箱の青い丸か、分岐元にする線を選んでください。") : hints[mode];
 }
 
 function render({keepFields = false} = {}) {
   closeNodeMenu();
+  endTreeDrag();
   const active = document.activeElement;
   const treeFocus = active?.dataset.select;
   const nodeFocus = active?.hasAttribute("data-box") ? active.closest("[data-node]").dataset.node : null;
@@ -1441,7 +1784,7 @@ function applyBranch(edgeId, position, source = null, port = null) {
 }
 
 function pickBox(id, port = null) {
-  if (mode === "connect") {
+  if (isConnecting()) {
     if (!pending) {
       pending = id;
       pendingPort = port;
@@ -1496,6 +1839,27 @@ function closestSnapOffset(first, second) {
   return Math.abs(first) <= Math.abs(second) ? first : second;
 }
 
+function connectedCenterSnapOffset(box, range) {
+  const node = nodes.get(box.id);
+  const top = box.y + drawing.origin.y;
+  const center = portAt(box, "top").x + drawing.origin.x;
+  const offsetFor = other => nearbySnapOffset(portAt(other, "top").x - center, range);
+  let closest = null;
+  for (const link of hierarchyLinks(node)) {
+    const parent = drawing.boxes.get(link.parent);
+    if (!node.alignTopConnections && usesSharedBus(link.connection) && parent.y + parent.height <= top) {
+      closest = closestSnapOffset(closest, offsetFor(parent));
+    }
+  }
+  for (const link of drawing.linksByParent.get(box.id)) {
+    const childBox = drawing.boxes.get(link.child);
+    if (!childBox.alignTopConnections && usesSharedBus(link.connection) && childBox.y >= top + box.height) {
+      closest = closestSnapOffset(closest, offsetFor(childBox));
+    }
+  }
+  return closest;
+}
+
 function blockSnapOffset(box, axis, range) {
   const dimension = axis === "x" ? "width" : "height";
   let closest = null;
@@ -1507,7 +1871,7 @@ function blockSnapOffset(box, axis, range) {
       closest = closestSnapOffset(closest, nearbySnapOffset(offset, range));
     }
   }
-  return Math.round(closest ?? nearbySnapOffset(snap(box[axis]) - box[axis], range) ?? 0);
+  return closest ?? nearbySnapOffset(snap(box[axis]) - box[axis], range) ?? 0;
 }
 
 function pinBlock(id, position) {
@@ -1757,16 +2121,17 @@ function startDrag(event) {
   const grip = event.target.closest("[data-wire-end]");
   const line = !wireEdit && mode === "select" && event.target.closest("[data-edge]");
   if ((grip && chosenWire) || line) {
-    const source = line ? line.dataset.edge : chosenWire.id;
+    const edgeId = line ? line.dataset.edge : chosenWire.id;
+    const source = hierarchyLink(nodes, edgeId)?.child ?? edgeId;
     const lineStart = line ? eventPoint(event) : null;
-    const [endpoint, wireEnd] = line ? nearestWireEnd(source, lineStart) : [null, grip.dataset.wireEnd];
-    const shared = line && chosenWire?.id !== source && document.elementsFromPoint(event.clientX, event.clientY).some(element => {
+    const [endpoint, wireEnd] = line ? nearestWireEnd(edgeId, lineStart) : [null, grip.dataset.wireEnd];
+    const shared = line && !drawing.related.has(edgeId) && chosenWire?.id !== edgeId && document.elementsFromPoint(event.clientX, event.clientY).some(element => {
       const id = element.dataset?.edge;
-      if (!id || id === source) return false;
+      if (!id || id === edgeId || drawing.related.has(id)) return false;
       const [other, kind] = nearestWireEnd(id, lineStart);
       return kind === wireEnd && distance(other, endpoint) === 0;
     });
-    drag = {id:event.pointerId, source, wireEnd, lineStart, shared,
+    drag = {id:event.pointerId, source, edgeId, wireEnd, lineStart, shared,
       client, capture:ui.viewport, moving:false};
     ui.viewport.setPointerCapture(event.pointerId);
     event.preventDefault();
@@ -1783,7 +2148,7 @@ function startDrag(event) {
     event.preventDefault();
     return;
   }
-  const handle = mode === "connect" ? event.target.closest("[data-handle]") : null;
+  const handle = isConnecting() ? event.target.closest("[data-handle]") : null;
   const body = mode === "select" && event.target.closest("[data-box]");
   const trigger = handle || body;
   if (!trigger) return;
@@ -1800,7 +2165,7 @@ function startDrag(event) {
   };
   drag.capture.setPointerCapture(event.pointerId);
   if (handle) {
-    ui.viewport.setAttribute("data-wiring", "");
+    if (mode === "connect") ui.viewport.setAttribute("data-wiring", "");
     event.preventDefault();
   }
 }
@@ -1830,13 +2195,14 @@ function nearbyBoxPort(cursor, boxes) {
   return best;
 }
 
-function dragTarget(event, {source, wireEnd} = {}) {
+function dragTarget(event, {source, wireEnd, edgeId} = {}) {
   const hover = document.elementFromPoint(event.clientX, event.clientY);
   const node = hover?.closest("[data-node]");
   const edge = hover?.closest("[data-edge]");
   let port = hover?.closest("[data-handle]")?.dataset.handle;
   if (wireEnd && wireEnd !== "junction" && !port) {
-    const box = drawing.boxes.get(node?.dataset.node || (wireEnd !== "parent" && source));
+    const related = drawing.related.get(edgeId)?.link;
+    const box = drawing.boxes.get(node?.dataset.node || (wireEnd !== "parent" && (related?.[wireEnd] ?? source)));
     const nearby = nearbyBoxPort(eventPoint(event), box ? [box] : drawing.boxes.values());
     const target = nearby && (node || ui.boxes.querySelector('[data-node="' + nearby.id + '"]'));
     return {node:target, edge, port:nearby?.port};
@@ -1856,13 +2222,21 @@ function dragTarget(event, {source, wireEnd} = {}) {
 
 function dragPosition(gesture, altKey = gesture.pointer.altKey) {
   const {pointer, start, client, source} = gesture;
-  const raw = point(Math.round(start.x + (pointer.clientX - client.x) / zoom),
-    Math.round(start.y + (pointer.clientY - client.y) / zoom));
+  const roundOffset = altKey ? Math.round : roundBlockPosition;
+  const raw = point(start.x + roundOffset((pointer.clientX - client.x) / zoom),
+    start.y + roundOffset((pointer.clientY - client.y) / zoom));
   const range = PLACEMENT_SNAP_DISTANCE * placementSnapScale(gesture, altKey);
   if (!range) return raw;
   const box = {...blockBounds(source), ...raw};
   const adjusted = point(raw.x + (raw.x === start.x ? 0 : blockSnapOffset(box, "x", range)),
     raw.y + (raw.y === start.y ? 0 : blockSnapOffset(box, "y", range)));
+  if (raw.x !== start.x) {
+    const offset = connectedCenterSnapOffset({...box, y:adjusted.y}, range);
+    if (offset !== null) {
+      const aligned = point(raw.x + offset, adjusted.y);
+      if (canMove(source, aligned)) return aligned;
+    }
+  }
   return canMove(source, adjusted) ? adjusted : raw;
 }
 
@@ -1896,28 +2270,49 @@ function selectWire(id, position) {
 
 function editWireEnd(kind) {
   if (!chosenWire) return;
-  wireEdit = wireEdit?.wireEnd === kind ? null : {source:chosenWire.id, wireEnd:kind};
+  const edgeId = chosenWire.id;
+  const source = hierarchyLink(nodes, edgeId)?.child ?? edgeId;
+  wireEdit = wireEdit?.wireEnd === kind ? null : {source, edgeId, wireEnd:kind};
   render();
   if (wireEdit) ui["wire-grips"].querySelector('[data-wire-end="' + kind + '"]')?.focus({preventScroll:true});
 }
 
 function planBlockConnection(source, sourcePort, target, targetPort) {
+  if (mode === "related") {
+    const from = drawing.boxes.get(source), to = drawing.boxes.get(target);
+    const dx = to.x + to.width / 2 - from.x - from.width / 2;
+    const dy = to.y + to.height / 2 - from.y - from.height / 2;
+    const sides = Math.abs(dx) >= Math.abs(dy)
+      ? (dx >= 0 ? ["right", "left"] : ["left", "right"])
+      : (dy >= 0 ? ["bottom", "top"] : ["top", "bottom"]);
+    return {related:{from:source, to:target, fromPort:sourcePort ?? sides[0], toPort:targetPort ?? sides[1]}};
+  }
   const destination = nodes.get(target);
-  if (!destination.parent && !destination.branch &&
-      connectionProblem(source, target, null) && !connectionProblem(target, source, null)) {
-    return {source:target, parent:source, confirmDirection:true,
+  const direct = {source, parent:target, connection:{childPort:sourcePort || "top", parentPort:targetPort || "bottom"}};
+  const directProblem = connectionProblem(source, target, null);
+  const fromBottomToTop = sourcePort === "bottom" && targetPort === "top";
+  if ((fromBottomToTop || directProblem && !destination.parent && !destination.branch) &&
+      !connectionProblem(target, source, null)) {
+    return {source:target, parent:source, confirmDirection:true, alternate:directProblem ? null : direct,
       connection:{childPort:targetPort || "top", parentPort:sourcePort || "bottom"}};
   }
-  return {source, parent:target, connection:{childPort:sourcePort || "top", parentPort:targetPort || "bottom"}};
+  return direct;
 }
 
 function plannedWire(gesture, target, cursor) {
-  const {source, port, wireEnd} = gesture;
+  const {source, port, wireEnd, edgeId} = gesture;
   const targetId = target.node?.dataset.node;
+  const related = drawing.related.get(edgeId)?.link;
+  if (related) {
+    return targetId === related[wireEnd] && target.port
+      ? {related:{...related, [wireEnd + "Port"]:target.port}, replaceRelated:related} : null;
+  }
+  if (mode === "related") return targetId ? planBlockConnection(source, port, targetId, target.port) : null;
   const edge = drawing.edges.get(target.edge?.dataset.edge);
   const existing = nodes.get(source);
-  const previous = existing.connection || defaultConnection;
-  const plan = {source, replace:!!wireEnd, parent:null, branch:null, connection:null};
+  const existingLink = hierarchyLink(nodes, edgeId);
+  const previous = existingLink?.connection || defaultConnection;
+  const plan = {source, replaceEdge:edgeId, parent:null, branch:null, connection:null};
   if (!wireEnd) {
     if (targetId) return planBlockConnection(source, port, targetId, target.port);
     if (edge) return {...plan, branch:branchConfig(edge.id, cursor, source, port)};
@@ -1926,7 +2321,7 @@ function plannedWire(gesture, target, cursor) {
   } else if (target.port) {
     if (wireEnd === "branch" && targetId === source) return {...plan, branch:{...existing.branch, port:target.port}};
     if (wireEnd === "child" && targetId === source) {
-      return {...plan, parent:existing.parent, connection:{...previous, childPort:target.port}};
+      return {...plan, parent:existingLink.parent, connection:{...previous, childPort:target.port}};
     }
     if (wireEnd === "parent" && targetId) {
       return {...plan, parent:targetId, connection:{...previous, parentPort:target.port}};
@@ -1937,17 +2332,46 @@ function plannedWire(gesture, target, cursor) {
 
 function applyWirePlan(plan) {
   if (!plan) return false;
-  const connect = () => connectBlock(plan.source, plan.parent, plan.branch, plan.connection, {replace:plan.replace});
-  if (!plan.confirmDirection) return connect();
+  if (plan.related) {
+    const problem = relatedConnectionProblem(plan);
+    if (problem) {
+      notify(problem);
+      return false;
+    }
+    const {related, replaceRelated} = plan;
+    if (replaceRelated) {
+      wireEdit = null;
+      commit({...graph, relatedLinks:graph.relatedLinks.map(link => link === replaceRelated ? related : link)});
+    } else {
+      setMode("select", false);
+      commit({...graph, relatedLinks:[...(graph.relatedLinks ?? []), related]}, {select:related.from});
+    }
+    return true;
+  }
+  const connect = ({source, parent, branch, connection, replaceEdge}) => connectBlock(source, parent, branch, connection, {replaceEdge});
+  if (!plan.confirmDirection) return connect(plan);
   const parent = nodes.get(plan.parent).label;
   const child = nodes.get(plan.source).label;
   setMode("select");
-  confirmAction("親子の向きを確認", "「" + parent + "」はすでに上位につながっています。その下位に「" + child + "」を接続しますか？",
-    connect, "下位ブロックとして接続");
+  if (plan.alternate) {
+    confirmAction("親子の向きを確認", "上位にするブロックを選んでください。",
+      () => connect(plan), "「" + parent + "」を上位にする",
+      {label:"「" + child + "」を上位にする", action:() => connect(plan.alternate)});
+  } else {
+    confirmAction("親子の向きを確認", "「" + parent + "」の下位に「" + child + "」を接続しますか？",
+      () => connect(plan), "下位ブロックとして接続");
+  }
   return true;
 }
 
+function relatedConnectionProblem({related, replaceRelated}) {
+  if (related.from === related.to) return "同じブロックにはつなげられません。";
+  if (!replaceRelated && drawing.related.has(relatedWireId(related))) return "この2つのブロックはすでに点線でつながっています。";
+  return "";
+}
+
 function plannedWirePath(plan, obstacles) {
+  if (plan.related) return relatedPath(plan.related, drawing.boxes, obstacles, drawing.edges);
   const box = drawing.boxes.get(plan.source);
   if (plan.branch) {
     const siblings = graph.nodes.flatMap(node => {
@@ -1957,23 +2381,36 @@ function plannedWirePath(plan, obstacles) {
     return routedBranches(siblings, drawing.edges, drawing.boxes).find(line => line.id === plan.source).points;
   }
   const parent = drawing.boxes.get(plan.parent);
-  const children = drawing.children.get(plan.parent).filter(child => child.id !== plan.source);
-  const busY = sharedBusY(parent, [...children.map(child => drawing.boxes.get(child.id)), box]);
+  const children = drawing.linksByParent.get(plan.parent).filter(link => link.id !== plan.replaceEdge)
+    .map(link => ({box:drawing.boxes.get(link.child), connection:link.connection}));
+  children.push({box, connection:plan.connection});
+  const busY = sharedBusY(parent, children, obstacles);
   return routedEdge(parent, box, busY, plan.connection, obstacles).points;
 }
 
-function fixedWireEnd({source, port, wireEnd}) {
+function fixedWireEnd({source, port, wireEnd, edgeId}) {
+  const related = drawing.related.get(edgeId)?.link;
+  if (related) {
+    const fixed = wireEnd === "from" ? "to" : "from";
+    const box = drawing.boxes.get(related[fixed]);
+    const side = related[fixed + "Port"];
+    return {position:portAt(box, side), side, box};
+  }
   const node = nodes.get(source);
   const box = drawing.boxes.get(source);
-  const connection = node.connection || defaultConnection;
+  const link = hierarchyLink(nodes, edgeId);
+  const connection = link?.connection || defaultConnection;
   if (wireEnd === "branch") {
     return {position:drawing.branches.find(item => item.id === source).start, side:null, box:null};
   }
   if (wireEnd === "child") {
-    const parent = drawing.boxes.get(node.parent);
+    const parent = drawing.boxes.get(link.parent);
     return {position:portAt(parent, connection.parentPort), side:connection.parentPort, box:parent};
   }
-  const side = wireEnd === "parent" ? connection.childPort : wireEnd === "junction" ? node.branch.port : port;
+  if (wireEnd === "parent") {
+    return {position:drawing.edges.get(edgeId).points.at(-1), side:connection.childPort, box};
+  }
+  const side = wireEnd === "junction" ? node.branch.port : port;
   return {position:portAt(box, side), side, box};
 }
 
@@ -2000,28 +2437,42 @@ function previewWire(gesture, event) {
   const cursor = eventPoint(event);
   const target = dragTarget(event, gesture);
   const plan = plannedWire(gesture, target, cursor);
-  const problem = plan && connectionProblem(plan.source, plan.parent, plan.branch, plan.replace);
+  const problem = plan && (plan.related ? relatedConnectionProblem(plan) : connectionProblem(plan.source, plan.parent, plan.branch, plan.replaceEdge));
   const obstacles = Array.from(drawing.boxes.values());
   const path = problem ? [] : plan ? plannedWirePath(plan, obstacles) : looseWirePath(gesture, cursor, obstacles);
   if (gesture.lineStart && !gesture.wireRenderPrepared) {
-    renderWires(drawing, gesture.source);
+    renderWires(drawing, gesture.edgeId);
     gesture.wireRenderPrepared = true;
   }
-  byId("preview-wire").setAttribute("d", pathD(path));
+  const preview = byId("preview-wire");
+  const related = mode === "related" || drawing.related.has(gesture.edgeId);
+  if (related) {
+    preview.style.strokeDasharray = relatedDash;
+    preview.style.strokeLinecap = "round";
+  }
+  preview.setAttribute("d", pathD(path));
   for (const element of ui.boxes.querySelectorAll(".snap-target")) element.classList.remove("snap-target");
   if (plan && !problem && target.node) {
     const {branch, connection, parent} = plan;
-    const side = branch?.port || (target.node.dataset.node === parent ? connection.parentPort : connection.childPort);
-    target.node.querySelector?.('[data-handle="' + side + '"]')?.classList.add("snap-target");
+    const targetId = target.node.dataset.node;
+    const side = plan.related ? plan.related[(gesture.wireEnd || "to") + "Port"] :
+      branch?.port || (targetId === parent ? connection.parentPort : connection.childPort);
+    const handle = target.node.querySelector('[data-handle="' + side + '"]');
+    if (handle) {
+      const box = drawing.boxes.get(targetId);
+      const offset = side === "top" && parent && targetId === plan.source ? path.at(-1).x - portAt(box, side).x : 0;
+      handle.style.setProperty("--port-preview-offset", offset + "px");
+      handle.classList.add("snap-target");
+    }
   }
   if (gesture.wireEnd) {
-    ui.wires.querySelector('[data-line-id="' + gesture.source + '"]')?.classList.toggle("wire-being-edited", !problem && !!path.length);
+    ui.wires.querySelector('[data-line-id="' + gesture.edgeId + '"]')?.classList.toggle("wire-being-edited", !problem && !!path.length);
   }
   const horizontalBranch = plan?.branch && path.length === 2 && path[0].y === path[1].y;
   ui.hint.textContent = problem || (horizontalBranch ? "水平にそろいました。" : plan ? (gesture.wireEnd ? "ここで接続位置を変更できます。" :
-    plan.branch ? "ここで離すと、線から分岐します。" : plan.confirmDirection ? "ここで離すと、親子の向きを確認できます。" :
+    plan.related ? "ここで離すと、点線でつながります。" : plan.branch ? "ここで離すと、線から分岐します。" : plan.confirmDirection ? "ここで離すと、親子の向きを確認できます。" :
     "ここで離すと、「" + nodes.get(plan.parent).label + "」の下位につながります。") :
-    gesture.wireEnd ? wireEditHint(gesture.wireEnd) : "つなぎ先のブロックか分岐元の線までドラッグ。");
+    gesture.wireEnd ? wireEditHint(gesture.wireEnd) : related ? "点線のつなぎ先を選んでください。" : "つなぎ先のブロックか分岐元の線までドラッグ。");
 }
 
 function previewDraggedFrame(gesture, altKey = gesture.pointer.altKey) {
@@ -2042,7 +2493,7 @@ function previewPlacementModifiers(event) {
 function moveDrag(event) {
   if (!drag) {
     if (wireEdit) previewWire(wireEdit, event);
-    else if (mode === "connect" && pending && pendingPort) previewWire({source:pending, port:pendingPort}, event);
+    else if (isConnecting() && pending && pendingPort) previewWire({source:pending, port:pendingPort}, event);
     return;
   }
   if (drag.id !== event.pointerId) return;
@@ -2086,7 +2537,7 @@ function moveDrag(event) {
 function stopDrag(event, canceled = false) {
   if (!drag || drag.id !== event.pointerId) return;
   const gesture = drag;
-  const {source, port, moving, capture, wireEnd, lineStart, shared} = gesture;
+  const {source, port, moving, capture, wireEnd, edgeId, lineStart, shared} = gesture;
   if (!canceled && gesture.pointer) trackPlacementPointer(gesture, event);
   if (!canceled && gesture.resize && moving) previewBlockSize(gesture);
   const target = !canceled && moving && !shared && (port || wireEnd) ? dragTarget(event, gesture) : {};
@@ -2104,9 +2555,9 @@ function stopDrag(event, canceled = false) {
     return;
   }
   if (wireEnd) {
-    if (!moving && lineStart) return selectWire(source, lineStart);
+    if (!moving && lineStart) return selectWire(edgeId, lineStart);
     if (!moving) return editWireEnd(wireEnd);
-    if (moveWireEnd(source, wireEnd, target, eventPoint(event))) return;
+    if (applyWirePlan(plannedWire(gesture, target, eventPoint(event)))) return;
     return render();
   }
   if (!port) {
@@ -2125,10 +2576,6 @@ function stopDrag(event, canceled = false) {
   render();
 }
 
-function moveWireEnd(id, kind, target, cursor) {
-  return applyWirePlan(plannedWire({source:id, wireEnd:kind}, target, cursor));
-}
-
 ui.viewport.addEventListener("pointerdown", startDrag);
 ui.viewport.addEventListener("pointermove", moveDrag);
 ui.viewport.addEventListener("pointerup", stopDrag);
@@ -2136,7 +2583,7 @@ ui.viewport.addEventListener("pointercancel", event => stopDrag(event, true));
 ui.viewport.addEventListener("lostpointercapture", event => stopDrag(event, true));
 ui.viewport.addEventListener("scroll", alignGrid, {passive:true});
 ui.viewport.addEventListener("mouseover", event => {
-  const edge = event.target.closest("[data-edge]");
+  const edge = event.target.closest("[data-edge]:not(.related-hit)");
   if (edge) edge.style.stroke = "#0002";
 });
 ui.viewport.addEventListener("mouseout", event => {
@@ -2187,7 +2634,7 @@ ui.viewport.addEventListener("click", event => {
     }
     return;
   }
-  const port = mode === "connect" && event.target.closest("[data-handle]");
+  const port = isConnecting() && event.target.closest("[data-handle]");
   if (node && port && event.detail === 0) {
     return pickBox(node.dataset.node, port.dataset.handle);
   }
@@ -2292,6 +2739,8 @@ ui.viewport.addEventListener("dblclick", event => {
 function chartSVG({exported = false} = {}) {
   const frames = graph.frames.map(frame => frameArtwork(frame, drawing));
   const lines = wireStrokes([...drawing.edges.values(), ...drawing.branches]).map(d => '<path d="' + d + '"/>').join("");
+  const related = Array.from(drawing.related.values(), line =>
+    '<path d="' + pathD(line.points) + '" stroke-dasharray="' + relatedDash + '"/>').join("");
   const dots = branchJunctions(drawing.branches).map(({x, y}) =>
     '<circle cx="' + x + '" cy="' + y + '" r="2.8" fill="#444"/>'
   ).join("");
@@ -2312,7 +2761,7 @@ function chartSVG({exported = false} = {}) {
       ).join("") + '</text>';
     const detailId = 'detail-' + node.id;
     const linkId = exported ? ' id="role-' + detailId + '"' : '';
-    const rect = ' x="' + x + '" y="' + y + '" width="' + width + '" height="' + height + '" rx="7"';
+    const rect = ' x="' + x + '" y="' + y + '" width="' + width + '" height="' + height + '" rx="' + BLOCK_CORNER_RADIUS + '"';
     const selectionLine = exported && node.backgroundColor
       ? '<rect class="role-selection-line"' + rect + ' fill="none" stroke="#fff" pointer-events="none" aria-hidden="true"/>' : '';
     return '<a class="role-link"' + linkId + ' data-role-id="' + node.id + '" href="#' + detailId + '" aria-label="' + escapeHTML(node.label + 'の詳細') +
@@ -2321,7 +2770,7 @@ function chartSVG({exported = false} = {}) {
   return '<svg xmlns="http://www.w3.org/2000/svg" role="group" aria-label="' + escapeHTML(graph.title) + '" width="' + drawing.width + '" height="' + drawing.height +
     '" viewBox="0 0 ' + drawing.width + ' ' + drawing.height + '"><title>' + escapeHTML(graph.title) +
     '</title>' + frames.map(frame => frame.outline).join("") +
-    '<g fill="none" stroke="#444" stroke-width="1.45" stroke-linejoin="round" stroke-linecap="round">' + lines +
+    '<g fill="none" stroke="#444" stroke-width="1.45" stroke-linejoin="round" stroke-linecap="round">' + lines + related +
     '</g>' + dots + '<g fill="#222" font-size="14">' + boxes + '</g>' + frames.map(frame => frame.caption).join("") + '</svg>';
 }
 
@@ -2424,13 +2873,19 @@ window.addEventListener("hashchange", syncRoleSelection);
   download(html, "html", "text/html");
 }
 
-function confirmAction(title, message, action, buttonLabel = "続ける") {
+function confirmAction(title, message, action, buttonLabel = "続ける", alternate = null) {
   const dialog = ui.confirm;
+  const alternateButton = dialog.querySelector('[value="alternate"]');
   ui["confirm-title"].textContent = title;
   ui["confirm-body"].textContent = message;
   dialog.querySelector('[value="ok"]').textContent = buttonLabel;
+  alternateButton.hidden = !alternate;
+  alternateButton.textContent = alternate?.label ?? "";
   dialog.returnValue = "";
-  dialog.addEventListener("close", () => { if (dialog.returnValue === "ok") action(); }, {once:true});
+  dialog.addEventListener("close", () => {
+    if (dialog.returnValue === "ok") action();
+    else if (dialog.returnValue === "alternate") alternate?.action();
+  }, {once:true});
   dialog.showModal();
 }
 
@@ -2450,6 +2905,13 @@ const actions = {
   delete:() => { if (selected) removeBlock(selected); },
   "delete-frame":removeFrame,
   disconnect:() => { if (selected) connectBlock(selected, null); },
+  "reverse-parent":() => {
+    const source = nodes.get(selected);
+    const plan = planTreeDrop(source, nodes.get(source?.parent));
+    if (!plan) return;
+    if (plan.problem) return notify(plan.problem);
+    confirmTreeReversal(plan);
+  },
   "cut-wire":cutWire,
   "auto-position":() => { if (selected) updateNode(selected, {position:null}); },
   "toggle-bold":() => {
@@ -2491,6 +2953,50 @@ const actions = {
   print:() => window.print(),
   download:exportView
 };
+
+ui.tree.addEventListener("dragstart", event => {
+  const row = event.target.closest(".tree-row");
+  if (!row) return;
+  const source = nodes.get(row.dataset.select);
+  const hint = source.branch ? "分岐元はブロック設定の「分岐する線」で変更できます。" : "上位にしたいブロックの行に重ねます。";
+  const reversal = planTreeDrop(source, nodes.get(source.parent));
+  const reverseTarget = reversal?.reverse
+    ? ui.tree.querySelector('[data-select="' + source.parent + '"]').nextElementSibling : null;
+  treeDrag = {row, hint, reverseTarget};
+  row.classList.add("tree-drag-source");
+  if (reverseTarget) {
+    reverseTarget.parentElement.classList.add("tree-item-reversible");
+    reverseTarget.hidden = false;
+  }
+  showTreeDrop(null, null, hint);
+  event.dataTransfer.effectAllowed = "move";
+  event.dataTransfer.setData("application/x-org-chart-block", source.id);
+});
+
+ui.tree.addEventListener("dragover", event => {
+  if (!treeDrag) return;
+  event.preventDefault();
+  const {item, state, message, plan} = treeDropAt(event.target);
+  event.dataTransfer.dropEffect = plan ? "move" : "none";
+  showTreeDrop(item, state, message);
+});
+
+ui.tree.addEventListener("dragleave", event => {
+  if (treeDrag && !ui.tree.contains(event.relatedTarget)) showTreeDrop(null, null, treeDrag.hint);
+});
+
+ui.tree.addEventListener("drop", event => {
+  if (!treeDrag) return;
+  event.preventDefault();
+  const {plan} = treeDropAt(event.target);
+  endTreeDrag();
+  if (!plan) return;
+  if (plan.reverse) confirmTreeReversal(plan);
+  else connectBlock(plan.source.id, plan.target.id, null, plan.source.connection ?? null,
+    {replaceEdge:plan.source.parent ? plan.source.id : null});
+});
+
+ui.tree.addEventListener("dragend", endTreeDrag);
 
 document.addEventListener("click", event => {
   const action = event.target.closest("[data-action]");
@@ -2587,9 +3093,17 @@ document.addEventListener("change", event => {
     commit({...graph, frames}, {keepFields:true});
   } else if (id === "node-label" && node) event.target.value = node.label;
   else if (node && (id === "node-width" || id === "node-height")) changeBlockSize(event.target, node.id);
-  else if (id === "parent-select" && node) connectBlock(node.id, value || null, null, null, {replace:true});
-  else if (id === "branch-edge" && node?.branch) {
-    connectBlock(node.id, null, {...node.branch, edge:value}, null, {replace:true});
+  else if (id === "top-connection-position" && node) {
+    const nextNodes = graph.nodes.map(item => item === node ? {...item, alignTopConnections:value === "aligned" || undefined} : item);
+    commit(keepBlockPositions({...graph, nodes:nextNodes}));
+    byId(id)?.focus({preventScroll:true});
+  } else if (node && Object.hasOwn(event.target.dataset, "parentEdge")) {
+    const replaceEdge = event.target.dataset.parentEdge || null;
+    const connection = hierarchyLink(nodes, replaceEdge)?.connection ?? null;
+    connectBlock(node.id, value || null, null, connection, {replaceEdge});
+    (byId(id) || byId("parent-select"))?.focus({preventScroll:true});
+  } else if (id === "branch-edge" && node?.branch) {
+    connectBlock(node.id, null, {...node.branch, edge:value}, null, {replaceEdge:node.id});
     byId(id)?.focus();
   } else if (node?.branch && ["branch-side", "branch-segment"].includes(id)) {
     const key = id.slice(7);
@@ -2603,6 +3117,7 @@ document.addEventListener("keydown", event => {
   if (event.key === "Escape") {
     if (!ui.viewer.hidden) showPreview(false);
     else if (!ui["node-menu"].hidden) closeNodeMenu(true);
+    else if (treeDrag) endTreeDrag();
     else if (drag) stopDrag({pointerId:drag.id}, true);
     else if (pending || mode !== "select") setMode("select");
     else selectBlock(null);
@@ -2615,6 +3130,14 @@ document.addEventListener("keydown", event => {
   if (frameTarget && (event.key === "Enter" || event.key === " ")) {
     event.preventDefault();
     selectFrame(frameTarget.dataset.frame);
+    return;
+  }
+  const relatedTarget = event.target.closest(".related-hit");
+  if (mode === "select" && relatedTarget && (event.key === "Enter" || event.key === " ")) {
+    event.preventDefault();
+    const midpoint = relatedTarget.getPointAtLength(relatedTarget.getTotalLength() / 2);
+    selectWire(relatedTarget.dataset.edge, midpoint);
+    ui["wire-grips"].querySelector('[data-wire-end="from"]')?.focus({preventScroll:true});
     return;
   }
   const box = event.target.closest("[data-box]")?.closest("[data-node]");
@@ -2647,7 +3170,7 @@ document.addEventListener("keydown", event => {
     event.preventDefault();
     undoRedo(false);
   } else if (!event.metaKey && !event.ctrlKey && !event.altKey) {
-    const keys = {v:"select", c:"connect", b:"branch", f:"frame"};
+    const keys = {v:"select", c:"connect", d:"related", b:"branch", f:"frame"};
     const tool = keys[event.key.toLowerCase()];
     if (tool) setMode(tool);
     if (event.key === "Backspace" || event.key === "Delete") {
